@@ -16,6 +16,7 @@ import {
   isDatasetPrivate,
   isPolicyNearCap,
   listPrivateDatasets,
+  planVisibilityTransition,
   policyByteSize,
   prefixArn,
   prefixIdFromArn,
@@ -457,6 +458,33 @@ describe("compaction: reading carve-outs back", () => {
 });
 
 describe("compaction: transitions", () => {
+  test.each([
+    { datasetId: "nm000543", noWriteNeeded: false },
+    { datasetId: "nm010000", noWriteNeeded: true },
+  ])(
+    "expands each stored wildcard once when publishing $datasetId",
+    ({ datasetId, noWriteNeeded }) => {
+      const policy = rawPolicy(["nm00????", "nm02????"]);
+      const expansionCounts = new Map<string, number>();
+      const plan = planVisibilityTransition(
+        policy,
+        BUCKET,
+        datasetId,
+        false,
+        undefined,
+        expansionCounts,
+      );
+      expect(plan.noWriteNeeded).toBe(noWriteNeeded);
+      expect(plan.expandedWildcard).toBe(!noWriteNeeded);
+      expect(expansionCounts).toEqual(
+        new Map([
+          ["nm00", 1],
+          ["nm02", 1],
+        ]),
+      );
+    },
+  );
+
   test("adding the tenth id of a decade compacts it", () => {
     const nine = rawPolicy(["staging", ...decade("nm00054").slice(0, 9)]);
     const next = addPrivateDataset(nine, BUCKET, "nm000549");
