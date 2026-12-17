@@ -52,6 +52,7 @@ import {
   type ComputeAdminErrorCode,
   type ComputeLedgerEntryView,
   type ComputePoolView,
+  PIPELINE_RELEASE_REFUSALS,
   isComputePlatformKey,
 } from "../../../../shared/contract/compute-admin";
 import {
@@ -80,7 +81,6 @@ import {
   putPolicy,
 } from "../../services/compute-policy";
 import { computeStatus } from "../../services/compute-status";
-import { RELEASE_ERRORS } from "../../services/pipeline-release";
 import type { Bindings, Variables } from "../../types/bindings";
 import type { AdminRouter } from "./shared";
 
@@ -92,7 +92,7 @@ export const SENTENCES: Record<ComputeAdminErrorCode, string> = {
   idempotency_key_required: "An Idempotency-Key header is required.",
   idempotency_key_invalid: "Idempotency-Key is 8 to 100 letters, digits or . _ -.",
   idempotency_conflict: "That Idempotency-Key was used for a different request.",
-  owner_only: "Only an owner can do that.",
+  owner_only: PIPELINE_RELEASE_REFUSALS.owner_only.sentence,
   account_not_found: "There is no such account.",
   pool_not_found: "There is no such pool.",
   would_go_negative: "That would make a stored total negative, so nothing was written.",
@@ -118,7 +118,7 @@ export const SENTENCES: Record<ComputeAdminErrorCode, string> = {
   target_has_no_pool: "That account has no pool of the word the charge is in.",
   release_pointer_changed:
     "Change the pipeline release, canary or revocations through the release commands.",
-  release_revoked_while_current: RELEASE_ERRORS.release_revoked_while_current[1],
+  release_revoked_while_current: PIPELINE_RELEASE_REFUSALS.release_revoked_while_current.sentence,
   policy_changed: POLICY_CHANGED_SENTENCE,
   partner_reservations_open:
     "This policy turns the partner contract off (freezing the open reservations counted in `open`) or changes what bound jobs are verified against (the jobs counted in `bound`). Send force_partner_off to do it anyway.",

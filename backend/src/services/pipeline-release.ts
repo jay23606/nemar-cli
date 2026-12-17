@@ -1,11 +1,14 @@
 import { NOTHING_TO_PROCESS_WORD } from "../../../shared/compute-recipes.js";
 import {
+  COMPUTE_ADMIN_ERROR_STATUS,
+  PIPELINE_RELEASE_REFUSALS,
+} from "../../../shared/contract/compute-admin.js";
+import {
   COMPUTE_IMAGE_DIGEST_RE,
   type ComputePolicy,
   ComputePolicyReadSchema,
   ComputePolicySchema,
   DEFAULT_PIPELINE_RECOMPUTE,
-  INVALID_PIPELINE_RECOMPUTE,
   PIPELINE_RELEASE_LABEL_RE,
   type PipelineCanarySettings,
   type PipelineRecompute,
@@ -46,72 +49,23 @@ import {
 
 type ReleaseEnv = Pick<Bindings, "COMPUTE_RECORDS" | "DB">;
 
+/**
+ * The words a release route answers with: the release table declared once in the shared contract, and the
+ * policy's own `policy_changed`. Nothing here declares a word, a status or a sentence of its own.
+ */
 export const RELEASE_ERRORS = {
-  owner_only: [403, "Only an owner can change a release."],
-  invalid_body: [400, "The release request body is invalid."],
-  invalid_recompute: [400, INVALID_PIPELINE_RECOMPUTE],
-  invalid_digest: [400, "Use an image digest of the form sha256:<64 lowercase hex digits>."],
-  invalid_image: [400, "Use a digest-only image reference."],
-  image_not_first_party: [400, "Use a nemarorg/nemar-python image from GitHub Container Registry."],
-  invalid_manifest: [400, "The image's manifest is invalid."],
-  sif_digest_required: [400, "A version 1 manifest requires a SIF digest."],
-  sif_digest_refused: [400, "A version 0 print cannot name a SIF digest."],
-  invalid_sif_digest: [400, "Use a SIF digest of the form sha256:<64 lowercase hex digits>."],
-  release_label_differs: [400, "The release label differs from the image's manifest."],
-  flavor_differs: [400, "The image flavor differs from the image's manifest."],
-  provider_not_first_party: [400, "The image's manifest must name the nemar provider."],
-  invalid_release: [
-    400,
-    "Use a release label of 1 to 64 letters, digits, dots, underscores, plus signs or hyphens.",
-  ],
-  invalid_note: [400, "A note must be 1 to 500 characters."],
-  invalid_policy: [400, "The resulting policy is invalid."],
-  release_exists: [409, "This image digest already has a different release object."],
-  release_unknown: [404, "No release object exists for that digest."],
-  release_unreadable: [409, "The release object cannot be read."],
-  release_tampered: [409, "The release object does not match its digest or manifest hash."],
-  current_release_unreadable: [
-    409,
-    "The policy's current release object is missing or altered; run release clear.",
-  ],
-  release_flavor: [409, "The release object's flavor does not match its slot."],
-  release_revoked: [409, "This image digest is revoked."],
-  release_revoked_while_current: [
-    409,
-    "Move the current release pointer before revoking an image it names.",
-  ],
-  release_tuple_shared: [
-    409,
-    "The candidate must change a recipe version or the engine for each shared tuple.",
-  ],
-  release_not_candidate: [409, "This digest is not the policy's canary candidate."],
-  no_canary_policy: [409, "The policy has no canary datasets and recipes."],
-  canary_not_passed: [
-    409,
-    "The canary has not passed. Use --accept to promote this release anyway.",
-  ],
-  release_clear_waiting_jobs: [
-    409,
-    "Cancel the waiting jobs of revoked images before clearing the release.",
-  ],
-  release_mismatch: [409, "The CUDA and CPU images must name the same release."],
-  release_incompatible: [409, "The release is incompatible with the compiled recipe offer."],
-  owner_changes_need_accept: [
-    409,
-    "Accept the owner-class changes with --accept to promote this release.",
-  ],
-  release_current: [409, "The policy already names this release."],
-  no_previous_release: [409, "There is no previous release pointer to restore."],
-  no_release: [409, "The policy has no release pointer to clear."],
-  policy_changed: [409, POLICY_CHANGED_SENTENCE],
-  release_unavailable: [503, "The release record store is unavailable."],
+  ...PIPELINE_RELEASE_REFUSALS,
+  policy_changed: {
+    status: COMPUTE_ADMIN_ERROR_STATUS.policy_changed,
+    sentence: POLICY_CHANGED_SENTENCE,
+  },
 } as const;
 
 export class ReleaseRefusal extends Error {
   constructor(
     readonly code: keyof typeof RELEASE_ERRORS,
     readonly details: object = {},
-    message: string = RELEASE_ERRORS[code][1],
+    message: string = RELEASE_ERRORS[code].sentence,
   ) {
     super(message);
   }

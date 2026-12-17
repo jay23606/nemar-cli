@@ -1514,7 +1514,7 @@ test("a revoked fallback stops the cron, named and eligible runs without writes"
       status: 409,
       body: {
         code: "release_revoked",
-        error: "This image digest is revoked. Nothing was dispatched.",
+        error: "This image digest is revoked.",
       },
     });
   }

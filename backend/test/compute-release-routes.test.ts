@@ -1,6 +1,10 @@
 /** CI TIER: process. Real admin routes over migrated SQLite and Miniflare R2. */
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import { ComputePolicySchema, DEFAULT_COMPUTE_POLICY } from "../../shared/contract/compute";
+import {
+  PIPELINE_RELEASE_REFUSALS,
+  isPipelineReleaseRefusal,
+} from "../../shared/contract/compute-admin";
 import vectors from "../../shared/contract/pipeline-manifest-vectors.v1.json";
 import {
   FIRST_PARTY_IMAGE_REPOSITORY,
@@ -16,7 +20,7 @@ import {
   getPolicy,
   putPolicy,
 } from "../src/services/compute-policy";
-import { readReleaseObject } from "../src/services/pipeline-release";
+import { RELEASE_ERRORS, readReleaseObject } from "../src/services/pipeline-release";
 import {
   COMPUTE_KEYS,
   type ComputeWho,
@@ -81,9 +85,31 @@ async function call(
   return { status: response.status, body: await response.json() };
 }
 
+/**
+ * A release word is answered with the shared table's status and sentence (`owner_only` from the compute gate
+ * too). The one other wording is `release_exists` when another account admitted the digest: it names who.
+ */
 function refuse(result: Awaited<ReturnType<typeof call>>, status: number, code: string) {
   expect([result.status, result.body.code]).toEqual([status, code]);
+  if (isPipelineReleaseRefusal(code)) {
+    expect(status).toBe(PIPELINE_RELEASE_REFUSALS[code].status);
+    const admittedByAnother =
+      code === "release_exists" &&
+      /^This image digest was admitted by another (owner|user)\.$/.test(String(result.body.error));
+    if (!admittedByAnother)
+      expect([code, result.body.error]).toEqual([code, PIPELINE_RELEASE_REFUSALS[code].sentence]);
+  }
 }
+
+test("the release routes' words are the shared release table and the policy's policy_changed", () => {
+  expect(Object.keys(RELEASE_ERRORS).sort()).toEqual(
+    [...Object.keys(PIPELINE_RELEASE_REFUSALS), "policy_changed"].sort(),
+  );
+  for (const word of Object.keys(
+    PIPELINE_RELEASE_REFUSALS,
+  ) as (keyof typeof PIPELINE_RELEASE_REFUSALS)[])
+    expect(RELEASE_ERRORS[word]).toBe(PIPELINE_RELEASE_REFUSALS[word]);
+});
 
 function versions() {
   return h.db.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM compute_policy").get()

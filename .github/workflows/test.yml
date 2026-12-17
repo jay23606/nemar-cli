@@ -1195,7 +1195,7 @@ jobs:
           # in CI, so the drift check ran on developer machines only. A missing template FAILS.
           NEMAR_PROCESS_DIR: process-copy
           NEMAR_REQUIRE_PROCESS_QUEUES: "1"
-          # Require the nemar-process source checks for terminal exits and the floor's memory rule.
+          # Require the nemar-process source checks for the floor's memory sizing and the Zarr input's delta paths.
           # A missing checkout or required source file fails the recipe drift test.
           NEMAR_REQUIRE_PROCESS_RECIPES: "1"
           NEMAR_DATASET_WORKFLOW_LIVE: dataset-workflows-live/.github/workflows/onboard-openneuro.yml
