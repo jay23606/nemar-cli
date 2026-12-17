@@ -13,6 +13,103 @@ what merged, and this file says what it meant.
 Newest first. Dates are the tag's publication date, UTC. Backfilled from 0.9.16 onward;
 earlier releases are described only by their generated notes.
 
+## 0.10.78 - 2026-12-18
+
+Release 0.10.78, the release that decouples nemar-cli from nemar-process (#3216).
+The epic's changes landed through `feature/epic-0.10.78`, merged into `dev` as #3252; it carries 0.10.77 through #3248 and the seam review's fixes.
+After this release a new nemar-process image reaches dispatch through `nemar admin compute release admit` and `promote`, with the image placed on every runner host, and with no nemar-cli release and no hand-edited registry.
+Until the owner promotes a release, every run uses the frozen `1.0.0-b7` values and `COMPUTE_RUNTIME_IMAGE` exactly as 0.10.77 did, so dispatch changes nothing at the deploy.
+
+**Pipeline releases.**
+
+- A pipeline release is one immutable object per image digest in `COMPUTE_RECORDS` (`pipeline-releases/<64 hex>.json`), holding the image's own manifest print and its SHA-256, and the owner policy names the current one with an audited `pipelines.release` pointer (#3227, ADR 0190).
+  The new commands are `nemar admin compute release admit|show|list|candidate|canary|revoke|promote|rollback|clear`, and every write is a dry run until `--apply`.
+  `promote`, `rollback`, `clear`, `candidate` and `revoke` are the owner's, as is admitting a version 0 print; `show`, `list` and `canary` are open to administrators.
+  Every policy write is a compare-and-swap on the newest version, and `rollback` restores the newest earlier different pointer.
+- The pipeline manifest version 1 contract (schema, conformance vectors and attestation predicate) is published in `shared/contract`, mirrored from nemar-process (#3229).
+  A version 1 admission records the Singularity Image Format (SIF) digest, and a promote refuses release-class changes and asks `--accept` for owner-class ones.
+- Dispatch, a waiting runner job's rebuild, progress, derivative keying, stamp sync and result limits read the release of the job's recorded image digest through the policy history (#3232, #3238, #3246).
+  A bound digest whose object is missing, unreadable or altered is refused as `release_unavailable`, and a tuple-mismatch hold stands only while its image is promoted.
+  A missing or unverified runner image (`image_missing`, `image_unverified`) no longer costs a dataset a cooldown or an attempt.
+- The recipe registry's versions, engine and checkpoint maps are a frozen fallback, read only while no release is promoted, and nemar-cli's CI no longer compares them with nemar-process (#3238).
+  A run whose bound release does not offer its recorded recipe version is answered `release_recipe_mismatch`, a permanent refusal.
+- The owner binds a canary candidate with `release candidate`, and `release canary` runs the policy's canary datasets and recipes under it on registered runners (#3241).
+  A candidate that shares a recipe, version, engine and input tuple with the current release is refused as `release_tuple_shared`, a promote refuses an unpassed canary unless accepted, and a successful canary's derivative is public and labeled unreviewed (ADR 0178).
+- `release revoke` withdraws a candidate or an image the pointer no longer names (#3241).
+  A revoked digest is refused as `release_revoked` at promotion, rollback, dispatch and runner claim, and `release clear` drops the pointer, the canary and the revocations once no job of a revoked image waits.
+- `release promote --recompute none|new|all` (default `new`) records how much of the catalog a promotion makes eligible again (#3247).
+  The dry run shows each scope's count per recipe and input, the eligible queue and the daily dispatcher honor the scope, and an eligible run is refused as `recompute_none` while the scope is `none`.
+- A first-party recipe that the promoted release names and nemar-cli does not is admitted by the owner's promote with `--accept` (#3246, ADR 0192).
+  An administrator runs it on one named dataset or from the eligible queue, never the daily dispatcher; it takes the floor's CPU grant, and its products stay private.
+  After a rollback to a release that lacks such a recipe, a run of it is refused as `recipe_not_in_release`, and the policy reader accepts and discards the next release's `pipelines.providers` and unknown `pipelines.release` members.
+- `PUT /admin/compute/policy` (`nemar admin compute policy set`) carries the release pointer, the canary settings and the revoked digests unchanged and refuses any change to them with `release_pointer_changed`: only the release commands move them (#3241).
+- A failed job's terminal exits come from the version 1 manifest of its bound release for the recipe and version it ran; a job with no matching version 1 recipe keeps its compiled exits (#3258, ADR 0193).
+
+**The admission workflow.**
+
+- `admit-pipeline-release.yml` admits nemar-process image releases: it runs daily at 06:17 UTC on the newest image tag and by hand for a named version, and the daily poll has an entry in the heartbeat registry (#3258, ADR 0193).
+  It also accepts a `repository_dispatch` of type `nemar-process-release`, which nemar-process does not send yet.
+  A tag whose GitHub release does not exist yet, or holds no digest records, is a notice and admits nothing; any other API error fails the run.
+  Before any admission, cosign 3.1.4 verifies both images' signatures and keyless manifest attestations under the issuer and identity pinned in nemar-cli's shared contract, and the verifier checks the attested manifest's bytes, flavor and release.
+  Production admission runs only from `main`, in the `production` environment that holds `PROD_ADMIN_API_KEY` and admits only `main`, and it never promotes there.
+  Staging admits and promotes the pair (accepted, recompute `new`), so each daily poll re-promotes the newest release in staging and undoes a manual staging rollback.
+  A re-admission whose manifest hash differs from the stored object's is `release_conflict` and opens one owner issue per digest.
+  The workflow runs only from `main`, so it is inert until this release reaches it.
+
+**Derivatives.**
+
+- A derivative stored from a verified, policy-bound release names its provider, release label and manifest SHA-256 under `GeneratedBy.release` in its `derivative.json` (#3240, ADRs 0175 and 0178 amended).
+  The public derivative host's folder answer and `nemar derivatives files` name the recipe, engine, release and image that made each folder.
+  Older derivatives name their image digest alone, and relocation carries the recorded provenance forward.
+
+**Dataset repositories.**
+
+- Commits that the central workflows and the Worker write to dataset repositories no longer carry `[skip ci]`, so the BIDS and version checks report on them (#3234, refs #3228, ADR 0182 amended).
+  Writers compare content before committing, and the enrichment webhook listens only for changes to its inputs.
+  On 2026-12-17 the owner's fleet strip removed the legacy per-repository `.github/workflows/llm-enrichment.yml` from 102 dataset repositories, and the workflow half, nemarDatasets/.github#189, merged after it.
+  The `xx099903` exemplar still holds the file, pending an owner decision.
+
+**Deploy note.**
+
+No migration and no `wrangler-sccn.toml` change: the compute switches are unchanged.
+The epic was merged into `dev` with a merge commit, not a squash, because nemar-process pins nemar-cli commit `ccecfe49` (#3229) in `tests/contract/nemar-cli-manifest-pin.json`, and that commit has to stay reachable.
+Nothing dispatches from a release until the owner promotes one: with no pointer, dispatch uses the frozen `1.0.0-b7` values and `COMPUTE_RUNTIME_IMAGE` (the v0.1.15 CUDA image since 0.10.77), which stays set.
+The first scheduled run of `admit-pipeline-release.yml` after the release reaches `main` admits the newest nemar-process release in production; the admitted object is inert until a policy version binds it.
+
+The 0.10.77 Worker reads and discards `pipelines.release`, `pipelines.canary` and `pipelines.revoked`, and Workers older than it refuse a policy that holds them (ADR 0190).
+Before rolling a Worker back past 0.10.78, save the policy from `release clear`'s dry run, cancel the waiting jobs of revoked images (`nemar admin compute jobs cancel`), apply `release clear`, and suspend `run --eligible` until the next promotion; otherwise 0.10.77 can claim those waiting jobs.
+Admitted release objects and policy versions are permanent.
+
+**Owner and operator steps after the release.**
+
+- For every release, place its SIF as `$NEMAR_SIF_ROOT/<64 hex>.sif` on every runner host and confirm that the runner doctor shows its signature before a canary or a promote (ADR 0190); runners do not pull it themselves yet (#3261).
+- The first production promotion is an identity promote of a `1.0.0-b7` image: v0.1.16 once the admission workflow admits it (its SIFs are already on every runner host), or the current v0.1.15 pin (SIFs also placed), admitted from its print with `release admit`.
+  Read `release show <cuda-digest>` and the promote dry run, confirm both name the same `1.0.0-b7` tuple, then apply `nemar admin compute release promote <cuda-digest> --cpu <cpu-digest> --recompute all --accept --apply`, where `<cpu-digest>` is the CPU image of the same release, so the queue keeps 0.10.77's eligibility rules.
+  Dispatch uses the CUDA image.
+  Never promote the v0.1.12 image, which prints `1.0.0-b6`.
+  Staging likewise, until the admission workflow promotes there from `main`.
+
+**Decisions.**
+
+This release adds ADR 0190 (a pipeline release is a manifest stored under its image digest, and the owner policy names the current one), ADR 0191 (#3231; nemar-process is the pipeline and nemar-compute is whatever runs it; they meet only at the result contract), ADR 0192 (a recipe is admitted by the release that names it; its third-party provider model is proposed) and ADR 0193 (releases are admitted by a verifying workflow, promoted by the owner and verified again by runners).
+ADR 0190 amends ADRs 0118 and 0122 and carries its own amendments for the manifest contract, the frozen fallback, provenance, canary and revocation, and the recompute scope; ADR 0191 refines ADRs 0118 and 0190.
+ADRs 0175 and 0178 record release provenance, and ADR 0182 records that dataset commits carry no CI skip marker.
+
+### Changed
+
+- Internal: the nemar-process drift test compares only the floor's memory sizing and the Zarr input's delta paths, since terminal exits now come from the release (#3258), and CI checks nemar-process out at `dev` for it (#3238).
+- Internal: #3248 merges 0.10.77 into the epic, keeping `test/fixtures/nemar-recipe-version.json` as the frozen v0.1.12 CPU print and adding the signed v0.1.14 print beside it.
+- Internal: the release refusal words, with their statuses and sentences, are declared once in `shared/contract/compute-admin.ts`, and the Worker's release routes, a pipeline run's release refusals and the CLI read them from there (#3262).
+
+### Known limits
+
+- Third-party providers (ADR 0192 decisions 7 to 10) are proposed, not accepted.
+- A release-only recipe runs on the floor's CPU grant, only when an administrator runs it, and its products stay private; lifting a limit takes a later release or a compiled entry (ADR 0192).
+- The pipeline stamp does not record its job's image digest (#3259), CI still reads the observation schema and queue template from nemar-process `dev` (#3260), runners do not pull and verify a release's SIF themselves (#3261), and the recipe fixtures have no pinned CUDA print (#3251).
+- The public store's recipe-version allowlist, the floor's memory constants, and the serving-index, result-limit and signal traits are still compiled (ADR 0191).
+- The website's compute coverage view does not yet accept a recipe the promoted release does not offer (nemarOrg/website#658).
+- `backend/test/compute-derivatives.test.ts` is outside the default typecheck (#3244), and the compute pool ledger crowd test is flaky under CI load (#3245).
+
 ## 0.10.77 - 2026-12-17
 
 Release 0.10.77.

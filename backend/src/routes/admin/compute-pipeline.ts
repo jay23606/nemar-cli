@@ -56,10 +56,10 @@ import { z } from "zod";
 import {
   RECIPE_INPUTS,
   defaultInput,
-  findRecipe,
   placeholderRefusal,
   recipeRunsInput,
   recipeRunsOn,
+  recipeTraits,
 } from "../../../../shared/compute-recipes.js";
 import { COMPUTE_EXECUTORS, COMPUTE_ROUTE_SENTENCES } from "../../../../shared/compute-state.js";
 import {
@@ -79,6 +79,7 @@ import {
   type ComputePipelineRefusal,
   type ComputePipelineResult,
   type ComputePipelineStampView,
+  PIPELINE_RELEASE_REFUSAL_SENTENCES,
 } from "../../../../shared/contract/compute-admin.js";
 import { RUNNER_ID_RE } from "../../../../shared/contract/compute-runner.js";
 import {
@@ -88,6 +89,7 @@ import {
 import { AUDIT_LOG_INSERT_SQL } from "../../db/audit-log.js";
 import { tapisSubmitConfigured } from "../../services/compute-lifecycle.js";
 import {
+  PipelineGridRefusal,
   pipelineCoverage,
   pipelineGrid,
   pipelineRunDetail,
@@ -105,6 +107,10 @@ import {
 } from "../../services/compute-pipeline.js";
 import { fieldPath } from "../../services/compute-policy.js";
 import { computeEnabled } from "../../services/compute-switches.js";
+import {
+  dispatchReleaseWithPolicy,
+  effectiveRecipe,
+} from "../../services/pipeline-release-resolve.js";
 import { isRecordingPath, runQuality } from "../../services/quality-admin.js";
 import type { Bindings, Variables } from "../../types/bindings.js";
 import { S3_UNAVAILABLE_HEADERS } from "../data.js";
@@ -147,6 +153,7 @@ const SENTENCES = {
   version_tag_absent:
     "The dataset's repository has no tag for that version, so the run could never be keyed and nothing was written; the tag must be restored first.",
   runtime_unavailable: "NEMAR's runtime image is not configured.",
+  ...PIPELINE_RELEASE_REFUSAL_SENTENCES,
   pipelines_account_missing: "The pipelines account is not set up.",
   compute_disabled: COMPUTE_ROUTE_SENTENCES.compute_disabled,
   live_attempt_exists:
@@ -165,7 +172,7 @@ const SENTENCES = {
   partition_not_offered: "That partition is not offered.",
   over_job_limit: "The job is over a limit.",
   bundle_too_large: "The bundle is too large.",
-} as const satisfies { [K in PipelineRefusal]?: string };
+} as const satisfies { [K in PipelineRefusal | PipelineGridRefusal["code"]]?: string };
 
 /** The words the route can answer with: those with a sentence, and every one of them is a refusal word. */
 type SentencedRefusal = keyof typeof SENTENCES;
@@ -447,6 +454,7 @@ async function audit(
 }
 
 function fail(c: Ctx, err: unknown) {
+  if (err instanceof PipelineGridRefusal) return refuse(c, err.code);
   console.error(
     "[admin/compute-pipeline] unexpected failure:",
     err instanceof Error ? err.name : typeof err,
@@ -494,7 +502,7 @@ export function registerComputePipelineAdminRoutes(admin: AdminRouter): void {
     const parsed = runBody.safeParse(await readJson(c));
     if (!parsed.success) return invalid(c, "invalid_body", parsed.error);
     const body = parsed.data;
-    const recipe = findRecipe(body.recipe);
+    const recipe = recipeTraits(body.recipe);
     if (recipe === null) return refuse(c, "recipe_unknown");
     // The executor is part of the request's validity, decided from the registry before anything is read:
     // a recipe is dispatched only to an executor it lists, and a runner run names ONE dataset (the queue's
@@ -527,28 +535,38 @@ export function registerComputePipelineAdminRoutes(admin: AdminRouter): void {
           input,
         });
         if (!dry.ok) return refuse(c, dry.code);
+        if (dry.blocked?.code === "recompute_none") return refuse(c, "recompute_none");
         return c.json({ ...dry, ok: true, dry_run: true });
-      }
-      if (!computeEnabled(c.env)) return refuse(c, "compute_disabled");
-      // A Tapis run on a Worker that cannot submit to Tapis is refused here, as `compute_disabled` is, before
-      // the stamp sync, the dispatch and the audit row; `dispatchPipelineJob` holds the same line for every
-      // other caller. A runner run never asks, and a dry run is answered above.
-      if (executor === "tapis" && !tapisSubmitConfigured(c.env)) {
-        return refuse(c, "tapis_unconfigured");
       }
       const actor = { kind: "admin", userId: c.get("user").id } as const;
 
       if (body.dataset !== undefined) {
+        // Refuse before the stamp sync, dispatch and audit. The eligible queue checks its own switches.
+        if (!computeEnabled(c.env)) return refuse(c, "compute_disabled");
+        if (executor === "tapis" && !tapisSubmitConfigured(c.env)) {
+          return refuse(c, "tapis_unconfigured");
+        }
+        const { release } = await dispatchReleaseWithPolicy(c.env);
+        if (release.kind === "refused") return refuse(c, release.word);
+        if (effectiveRecipe(body.recipe, release) === null)
+          return refuse(
+            c,
+            release.kind === "fallback" ? "recipe_unknown" : "recipe_not_in_release",
+          );
         await syncPipelineStamps(c.env);
-        const result = await dispatchPipelineJob(c.env, {
-          recipe: body.recipe,
-          datasetId: body.dataset,
-          version: body.version,
-          actor,
-          executor,
-          input,
-          rerun: body.rerun === true,
-        });
+        const result = await dispatchPipelineJob(
+          c.env,
+          {
+            recipe: body.recipe,
+            datasetId: body.dataset,
+            version: body.version,
+            actor,
+            executor,
+            input,
+            rerun: body.rerun === true,
+          },
+          release,
+        );
         const audited = await audit(
           c,
           body.recipe,
@@ -584,6 +602,18 @@ export function registerComputePipelineAdminRoutes(admin: AdminRouter): void {
         limit: body.limit ?? COMPUTE_PIPELINE_RUN_LIMIT_DEFAULT,
         actor,
       });
+      if (
+        run.dispatched === 0 &&
+        (run.stoppedBy === "recompute_none" ||
+          run.stoppedBy === "compute_disabled" ||
+          run.stoppedBy === "tapis_unconfigured" ||
+          run.stoppedBy === "release_unavailable" ||
+          run.stoppedBy === "recipe_unknown" ||
+          run.stoppedBy === "recipe_not_in_release" ||
+          run.stoppedBy === "release_revoked")
+      ) {
+        return refuse(c, run.stoppedBy);
+      }
       const audited = await audit(
         c,
         body.recipe,
@@ -625,7 +655,7 @@ export function registerComputePipelineAdminRoutes(admin: AdminRouter): void {
     const query = gridQuery.safeParse(c.req.query());
     if (!query.success) return invalid(c, "invalid_query", query.error);
     const q = query.data;
-    const recipe = findRecipe(q.recipe);
+    const recipe = recipeTraits(q.recipe);
     if (recipe === null) return refuse(c, "recipe_unknown");
     try {
       if (q.sync === "1") await syncPipelineStamps(c.env);
@@ -660,7 +690,7 @@ export function registerComputePipelineAdminRoutes(admin: AdminRouter): void {
     const stampId = stampParam(c.req.param("stamp"));
     if (stampId === null) return invalid(c, "invalid_query", stampIssue());
     try {
-      const detail = await pipelineRunDetail(c.env.DB, stampId);
+      const detail = await pipelineRunDetail(c.env, stampId);
       if (detail === null) return refuseAdmin(c, "stamp_not_found");
       return c.json(detail);
     } catch (err) {

@@ -33,13 +33,13 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { Hono } from "hono";
 import {
-  COMPUTE_RECIPES,
   RECIPE_INPUTS,
+  RECIPE_TRAITS,
   findRecipe,
   jobByteBound,
   recipeRunsInput,
 } from "../../shared/compute-recipes";
-import { LAUNCHER_FILES } from "../../shared/contract/compute";
+import { DEFAULT_COMPUTE_POLICY, LAUNCHER_FILES } from "../../shared/contract/compute";
 import { ComputeStatusResponseSchema } from "../../shared/contract/compute-admin";
 import {
   LaunchSpecSchema,
@@ -97,6 +97,7 @@ import {
 } from "./helpers/compute-lifecycle-fixture";
 import { seedEegDataset, seedPipelinesAccount } from "./helpers/compute-pipeline-fixture";
 import { roundTripD1, seedUser, setPolicy } from "./helpers/compute-seed";
+import { wrapD1 } from "./helpers/d1";
 import {
   type GithubCompareStandin,
   startGithubCompareStandin,
@@ -509,6 +510,75 @@ const failing = (n: number): R2Bucket => {
 // --- (a) The claim -----------------------------------------------------------------------------------------
 
 describe("the claim", () => {
+  test.each([{}, { free_disk_bytes: 100 * 1024 ** 3 }])(
+    "a revoked waiting digest is skipped without reordering other jobs (%j)",
+    async (disk) => {
+      const revoked = await dispatch();
+      const alternative = `sha256:${"f".repeat(64)}`;
+      const nonRevoked = {
+        ...env,
+        COMPUTE_RUNTIME_IMAGE: CUDA_REF.replace(CUDA_DIGEST, alternative),
+      };
+      const first = await dispatch(nonRevoked);
+      const second = await dispatch(nonRevoked);
+      await age(revoked, "created_at", "-3 minutes");
+      await age(first, "created_at", "-2 minutes");
+      await age(second, "created_at", "-1 minutes");
+      const by = await runner();
+      const policy = (revoked: string[]) => ({
+        pipelines: { ...DEFAULT_COMPUTE_POLICY.pipelines, revoked },
+      });
+      await setPolicy(env.DB, ids.owner, policy([RUNTIME_IMAGE_DIGEST]));
+      const picked = RunnerClaimResponseSchema.parse((await claim(by, 3, disk)).body);
+      expect(picked.jobs.map(({ id }) => id)).toEqual([first, second]);
+      expect(await row(revoked)).toMatchObject({
+        state: "created",
+        runner_claimed_at: null,
+        claim_attempts: 0,
+      });
+      await setPolicy(env.DB, ids.owner, policy([]));
+      const next = RunnerClaimResponseSchema.parse((await claim(by, 1, disk)).body);
+      expect(next.jobs.map(({ id }) => id)).toEqual([revoked]);
+    },
+  );
+
+  test.each([undefined, 100 * 1024 ** 3])(
+    "a revocation committed between claim statements stops the next lease (disk %s)",
+    async (disk) => {
+      const by = await runner();
+      const first = await dispatch();
+      const waiting = await dispatch();
+      await age(first, "created_at", "-2 minutes");
+      await age(waiting, "created_at", "-1 minutes");
+      let claims = 0;
+      const db = wrapD1(env.DB, async (query) => {
+        if (query.includes("claim_attempts = claim_attempts + 1") && ++claims === 2)
+          await setPolicy(env.DB, ids.owner, {
+            pipelines: { ...DEFAULT_COMPUTE_POLICY.pipelines, revoked: [RUNTIME_IMAGE_DIGEST] },
+          });
+      });
+      const answered = await claimRunnerJobs({ ...env, DB: db }, by.principal, 2, disk);
+      expect(answered.jobs.map(({ id }) => id)).toEqual([first]);
+      expect(await row(waiting)).toMatchObject({ state: "created", runner_claimed_at: null });
+    },
+  );
+
+  test("an unreadable policy leaves every job unclaimed even without a free-disk figure", async () => {
+    const by = await runner();
+    const id = await dispatch();
+    await env.DB.prepare("INSERT INTO compute_policy (policy_json, set_by) VALUES ('{}', ?1)")
+      .bind(ids.owner)
+      .run();
+    const result = await claim(by);
+    expect(result.status).toBe(200);
+    expect(RunnerClaimResponseSchema.parse(result.body).jobs).toEqual([]);
+    expect(await row(id)).toMatchObject({
+      state: "created",
+      runner_claimed_at: null,
+      claim_attempts: 0,
+    });
+  });
+
   test("answers the lease, the specification and the image, and records the claim (MUTATION: drop the launch digest write)", async () => {
     const r = await runner();
     const jobId = await dispatch();
@@ -1573,7 +1643,9 @@ describe("the recipe of a runner job is the recipe's", () => {
 /**
  * `nemar-ica` over the Zarr serving copy on a runner (portable compute card Q1z): its job is the GPU pool's, so a
  * runner of that pool with a GPU claims it and one registered there with none does not. The image is the CUDA one,
- * the one `COMPUTE_RUNTIME_IMAGE` pins for every recipe (`test/fixtures/nemar-recipe-version.json`).
+ * the single image `COMPUTE_RUNTIME_IMAGE` pins for every recipe; here it is `CUDA_REF` (nemar-process v0.1.12's CUDA
+ * image, a test value, not the deployed pin). The `test/fixtures/nemar-recipe-version*.json` files record CPU images'
+ * prints, not this image.
  */
 describe("nemar-ica's Zarr job is claimed by a runner with a GPU in its pool", () => {
   /** An administrator's runner dispatch of nemar-ica over a fresh dataset's serving copy, and its job id. */
@@ -2947,12 +3019,16 @@ describe("a signal recipe's job is bounded by its dataset's stores, and a runner
     ).toHaveLength(1);
   });
 
-  test("a claim that states none runs the statement it ran before; one that states it, the free-disk text (MUTATION: one statement for both)", () => {
+  test("both runner claim forms read revocations twice and the disk form checks the byte bound", () => {
     expect(claimRunnerJobSql({ ENVIRONMENT: "production" } as Bindings)).toBe(CLAIM_RUNNER_JOB_SQL);
     expect(claimRunnerJobSql({ ENVIRONMENT: "production" } as Bindings, true)).toBe(
       CLAIM_RUNNER_JOB_DISK_SQL,
     );
-    expect(CLAIM_RUNNER_JOB_SQL).not.toContain("?10");
+    expect(CLAIM_RUNNER_JOB_SQL).not.toContain("<= ?10");
+    const currentRevocations =
+      "(SELECT policy_json FROM compute_policy ORDER BY version DESC LIMIT 1), '$.pipelines.revoked'";
+    expect(CLAIM_RUNNER_JOB_SQL.split(currentRevocations)).toHaveLength(3);
+    expect(CLAIM_RUNNER_JOB_DISK_SQL.split(currentRevocations)).toHaveLength(3);
     expect(CLAIM_RUNNER_JOB_DISK_SQL).toContain("<= ?10");
     // The job's own bound and the held jobs' bounds, over the picked row and the written row.
     expect(CLAIM_RUNNER_JOB_DISK_SQL.split("?11 + COALESCE")).toHaveLength(5);
@@ -3132,7 +3208,7 @@ describe("a signal recipe's job is bounded by its dataset's stores, and a runner
       // the records bucket. Every input a runner runs, of every recipe, is checked through the dispatch's own
       // builder: the members `buildLaunch` copies into the launch must stage nothing.
       let checked = 0;
-      for (const recipe of COMPUTE_RECIPES) {
+      for (const recipe of RECIPE_TRAITS) {
         for (const input of RECIPE_INPUTS) {
           if (!recipeRunsInput(recipe, input, "runner")) continue;
           const spec = recipeJobSpec(recipe, {

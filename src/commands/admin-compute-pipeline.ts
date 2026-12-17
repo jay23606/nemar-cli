@@ -21,7 +21,7 @@
 
 import { Command } from "commander";
 import { PIPELINE_STALLED_SECONDS } from "../../shared/compute-checkpoints.js";
-import { COMPUTE_RECIPES, RECIPE_INPUTS } from "../../shared/compute-recipes.js";
+import { RECIPE_INPUTS, RECIPE_TRAITS } from "../../shared/compute-recipes.js";
 import {
   COMPUTE_PIPELINE_GRID_PAGE_DEFAULT,
   COMPUTE_PIPELINE_GRID_PAGE_MAX,
@@ -45,6 +45,8 @@ import {
   type ComputePipelineRunResponse,
   type ComputePipelineStampView,
   type ComputeRunQualityResponse,
+  PIPELINE_RELEASE_REFUSAL_SENTENCES,
+  type PipelineRunReleaseRefusal,
 } from "../../shared/contract/compute-admin.js";
 import { PROGRESS_MAX_FAILURES } from "../../shared/contract/compute-progress.js";
 import { RUNNER_ID_RE } from "../../shared/contract/compute-runner.js";
@@ -74,6 +76,13 @@ const RECIPE_RE = /^[a-z][a-z0-9-]{0,63}$/;
 /** A fixed word, made plain before it reaches a terminal. */
 const word = (value: string): string => plain(value);
 
+const isRunReleaseRefusal = (code: string): code is PipelineRunReleaseRefusal =>
+  Object.hasOwn(PIPELINE_RELEASE_REFUSAL_SENTENCES, code);
+
+/** A run's refusal word as printed: every run release word as its shared sentence, any other word plainly. */
+export const refusalText = (code: string): string =>
+  isRunReleaseRefusal(code) ? PIPELINE_RELEASE_REFUSAL_SENTENCES[code] : word(code);
+
 function memoryNeed(memoryMb: number | undefined): string {
   return memoryMb === undefined ? "" : `, needs ${memoryMb.toLocaleString("en-US")} MiB`;
 }
@@ -91,7 +100,7 @@ function resultLine(r: ComputePipelineResult): string {
   }
   const blocked =
     r.blocked_by && r.blocked_by.length > 0 ? ` [${r.blocked_by.map(word).join(", ")}]` : "";
-  return `  ${word(r.dataset_id)}${r.version ? ` ${word(r.version)}` : ""}: refused, ${word(r.code ?? "?")}${blocked}${memoryNeed(r.memory_mb)}`;
+  return `  ${word(r.dataset_id)}${r.version ? ` ${word(r.version)}` : ""}: refused, ${refusalText(r.code ?? "?")}${blocked}${memoryNeed(r.memory_mb)}`;
 }
 
 /** What a run had room for, and what bounded it, in words a person reads (the fixed words are the Worker's). */
@@ -131,7 +140,11 @@ function printRun(res: ComputePipelineRunResponse): void {
       const c = res.config;
       const needs = [
         `compute ${c.compute_enabled ? "on" : "OFF"}`,
-        `runtime image ${c.runtime_image ? "set" : "NOT SET"}`,
+        c.release === "ok"
+          ? "promoted release available"
+          : c.release === "unavailable"
+            ? "promoted release UNAVAILABLE"
+            : `runtime image ${c.runtime_image ? "set" : "NOT SET"}`,
         `pipelines account ${c.pipelines_account ? "present" : "MISSING"}`,
       ];
       if (runner) needs.push(`runners ${c.runners_enabled ? "on" : "OFF"}`);
@@ -158,7 +171,7 @@ function printRun(res: ComputePipelineRunResponse): void {
           : "";
       const reason = res.blocked.reason ? `, reason ${word(res.blocked.reason)}` : "";
       say(
-        `  blocked: ${word(res.blocked.code)}${terms}${reason}${memoryNeed(res.blocked.memory_mb)}`,
+        `  blocked: ${refusalText(res.blocked.code)}${terms}${reason}${memoryNeed(res.blocked.memory_mb)}`,
       );
     }
     if (res.blocked_by_term) {
@@ -174,7 +187,7 @@ function printRun(res: ComputePipelineRunResponse): void {
     `${word(res.recipe)}${runner ? " (runner)" : ""}: dispatched ${res.dispatched ?? 0} of ${results.length} tried`,
   );
   for (const r of results) say(resultLine(r));
-  if (res.stopped_by) say(`  stopped by ${word(res.stopped_by)}`);
+  if (res.stopped_by) say(`  stopped by ${refusalText(res.stopped_by)}`);
   if (res.room) say(roomLine(res.room, "before the run"));
 }
 
@@ -394,7 +407,10 @@ pipelineCommand
               : "";
           const reason = refusal.reason ? `, reason ${word(refusal.reason)}` : "";
           const memory = json ? "" : memoryNeed(refusal.memoryMb);
-          failMessage(`${err.message} (${word(refusal.code)}${terms}${reason}${memory})`, {
+          const sentence = isRunReleaseRefusal(refusal.code)
+            ? PIPELINE_RELEASE_REFUSAL_SENTENCES[refusal.code]
+            : err.message;
+          failMessage(`${sentence} (${word(refusal.code)}${terms}${reason}${memory})`, {
             json,
             answered: true,
           });
@@ -486,7 +502,7 @@ pipelineCommand
 // --- The grid (ADR 0134 decision 5, epic #2324 phase 4a) ----------------------------------------------------
 
 /** The recipe `status` shows when none is named: the first the Worker runs automatically. */
-const DEFAULT_GRID_RECIPE = COMPUTE_RECIPES.find((r) => r.autoDispatch)?.name ?? "nemar-floor";
+const DEFAULT_GRID_RECIPE = RECIPE_TRAITS.find((r) => r.autoDispatch)?.name ?? "nemar-floor";
 
 /** A cell's mark as one or two characters after its counts. */
 const MARK_SUFFIX: Record<string, string> = {

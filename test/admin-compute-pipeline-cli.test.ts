@@ -58,8 +58,10 @@ import {
   ComputePipelineRunResponseSchema,
   ComputePipelineStatusResponseSchema,
   ComputeRunQualityResponseSchema,
+  PIPELINE_RELEASE_REFUSALS,
+  PIPELINE_RUN_RELEASE_REFUSALS,
 } from "../shared/contract/compute-admin";
-import { cellText } from "../src/commands/admin-compute-pipeline";
+import { cellText, refusalText } from "../src/commands/admin-compute-pipeline";
 
 const CLI_ENTRY = join(import.meta.dir, "..", "src", "index.ts");
 const REPO_ROOT = join(import.meta.dir, "..");
@@ -894,6 +896,15 @@ describe("quality <stamp-id>", () => {
 });
 
 describe("what is printed", () => {
+  test("every release word a run is refused with prints its shared sentence; any other word prints plainly", () => {
+    for (const code of PIPELINE_RUN_RELEASE_REFUSALS)
+      expect([code, refusalText(code)]).toEqual([code, PIPELINE_RELEASE_REFUSALS[code].sentence]);
+    // A release word a run is never refused with, and a word that is not a release word, print as words.
+    expect(refusalText("release_exists")).toBe("release_exists");
+    expect(refusalText("over_concurrency")).toBe("over_concurrency");
+    expect(refusalText("toString")).toBe("toString");
+  });
+
   test("an answer with keys the CLI does not know is shown, not refused", async () => {
     await world(["nm000104"]);
     augment = true;

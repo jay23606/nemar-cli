@@ -354,6 +354,11 @@ describe("(e) the order of the refusals and the dry run", () => {
 
     expect(await asked(off, "nemar-floor", admin)).toMatchObject({ code: "compute_disabled" });
     expect(await asked(env, "nemar-nope", admin)).toMatchObject({ code: "recipe_unknown" });
+    expect(
+      await dispatchEligible(env, { recipe: "nemar-nope", actor: admin, limit: 1 }),
+    ).toMatchObject({
+      stoppedBy: "recipe_unknown",
+    });
     // The cron is the Tapis queue's: a runner run is an administrator's.
     expect(await asked(env, "nemar-floor", cron, "runner")).toMatchObject({
       code: "recipe_not_automatic",
@@ -393,6 +398,7 @@ describe("(e) the order of the refusals and the dry run", () => {
       expect(res.body.config).toEqual({
         compute_enabled: true,
         runtime_image: true,
+        release: "none",
         pipelines_account: true,
         tapis_configured: false,
       });
@@ -409,6 +415,7 @@ describe("(e) the order of the refusals and the dry run", () => {
     expect(res.body.config).toEqual({
       compute_enabled: true,
       runtime_image: true,
+      release: "none",
       pipelines_account: true,
       tapis_configured: true,
     });
@@ -432,9 +439,11 @@ describe("(e) the order of the refusals and the dry run", () => {
       expect(Object.keys(res.body.config).sort()).toEqual([
         "compute_enabled",
         "pipelines_account",
+        "release",
         "runners_enabled",
         "runtime_image",
       ]);
+      expect(res.body.config.release).toBe("none");
     }
   });
 });
