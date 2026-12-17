@@ -75,7 +75,7 @@
  * NO MAIL. Nothing here imports a mail service; the other network is Tapis, through the gateway's own submit.
  */
 
-import { COMPUTE_RECIPES, type ComputeRecipe } from "../../../shared/compute-recipes.js";
+import { RECIPE_TRAITS } from "../../../shared/compute-recipes.js";
 import { COMPUTE_PIPELINE_RUN_PER_INVOCATION } from "../../../shared/contract/compute-admin.js";
 import type { Bindings } from "../types/bindings.js";
 import {
@@ -87,9 +87,9 @@ import {
   poolOfRecipe,
   syncPipelineStamps,
 } from "./compute-pipeline.js";
-import { ComputePolicyUnreadable, getPolicy } from "./compute-policy.js";
+import { ComputePolicyUnreadable } from "./compute-policy.js";
 import { computePipelinesDispatchEnabled } from "./compute-switches.js";
-import { currentRelease } from "./pipeline-release-resolve.js";
+import { currentReleaseWithPolicy } from "./pipeline-release-resolve.js";
 import { isExactProduction } from "./repull-switches.js";
 
 /**
@@ -167,8 +167,7 @@ export async function runComputePipelineDispatchCron(
   const db = env.DB;
   try {
     result.synced = await syncPipelineStamps(env);
-    const policy = (await getPolicy(db)).policy;
-    const release = await currentRelease(env, policy);
+    const { policy, release } = await currentReleaseWithPolicy(env);
     // The one scan of the day's count in a tick (`PIPELINE_JOBS_TODAY_SQL` is a full table scan): every
     // recipe's room adds what this tick has dispatched to it, and `dispatchEligible` is handed the room.
     result.today = await pipelineJobsToday(db);
@@ -176,7 +175,7 @@ export async function runComputePipelineDispatchCron(
     const refusedPools = new Set<string>();
     let ended = false;
 
-    for (const recipe of COMPUTE_RECIPES) {
+    for (const recipe of RECIPE_TRAITS) {
       if (!recipe.autoDispatch) continue;
       const outcome: RecipeOutcome = {
         recipe: recipe.name,

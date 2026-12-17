@@ -89,6 +89,7 @@ import {
 import { AUDIT_LOG_INSERT_SQL } from "../../db/audit-log.js";
 import { tapisSubmitConfigured } from "../../services/compute-lifecycle.js";
 import {
+  PipelineGridRefusal,
   pipelineCoverage,
   pipelineGrid,
   pipelineRunDetail,
@@ -168,7 +169,7 @@ const SENTENCES = {
   partition_not_offered: "That partition is not offered.",
   over_job_limit: "The job is over a limit.",
   bundle_too_large: "The bundle is too large.",
-} as const satisfies { [K in PipelineRefusal]?: string };
+} as const satisfies { [K in PipelineRefusal | PipelineGridRefusal["code"]]?: string };
 
 /** The words the route can answer with: those with a sentence, and every one of them is a refusal word. */
 type SentencedRefusal = keyof typeof SENTENCES;
@@ -450,6 +451,7 @@ async function audit(
 }
 
 function fail(c: Ctx, err: unknown) {
+  if (err instanceof PipelineGridRefusal) return refuse(c, err.code);
   console.error(
     "[admin/compute-pipeline] unexpected failure:",
     err instanceof Error ? err.name : typeof err,
@@ -674,7 +676,7 @@ export function registerComputePipelineAdminRoutes(admin: AdminRouter): void {
     const stampId = stampParam(c.req.param("stamp"));
     if (stampId === null) return invalid(c, "invalid_query", stampIssue());
     try {
-      const detail = await pipelineRunDetail(c.env.DB, stampId);
+      const detail = await pipelineRunDetail(c.env, stampId);
       if (detail === null) return refuseAdmin(c, "stamp_not_found");
       return c.json(detail);
     } catch (err) {
