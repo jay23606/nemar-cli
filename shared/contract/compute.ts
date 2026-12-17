@@ -1104,6 +1104,20 @@ const pipelineReleaseImage = z
     manifest_sha256: z.string().regex(PIPELINE_RELEASE_HASH_RE),
   })
   .strict();
+export const PipelineCanarySettingsSchema = z
+  .object({
+    datasets: z.array(z.string().regex(COMPUTE_DATASET_ID_RE)).min(1).max(10),
+    recipes: z
+      .array(z.string().regex(/^[a-z0-9-]{1,64}$/))
+      .min(1)
+      .max(8),
+    input: z.enum(["zarr", "bids"]),
+  })
+  .strict();
+export type PipelineCanarySettings = z.infer<typeof PipelineCanarySettingsSchema>;
+const pipelineCanary = PipelineCanarySettingsSchema.extend({
+  candidate: pipelineReleaseImage.optional(),
+});
 const PipelineReleasePointerSchema = z
   .object({
     provider: z.literal("nemar"),
@@ -1143,6 +1157,8 @@ export const ComputePolicySchema = z
          * A pre-release Worker without the forward-read shim finds a policy with this key unreadable.
          */
         release: PipelineReleasePointerSchema.optional(),
+        canary: pipelineCanary.optional(),
+        revoked: z.array(z.string().regex(COMPUTE_IMAGE_DIGEST_RE)).max(64).optional(),
       })
       .strict(),
     clients: z.record(z.string().regex(CLIENT_ID_RE), ComputeClientCapsSchema),
@@ -1230,16 +1246,7 @@ export const ComputePolicySchema = z
   })
   .strict();
 
-/**
- * The 0.10.77 rollback Worker discards all three release keys. Starting in 0.10.78, the
- * release pointer is strict and readers still discard the two reserved keys below.
- */
-export const ComputePolicyReadSchema = ComputePolicySchema.extend({
-  pipelines: ComputePolicySchema.shape.pipelines.extend({
-    canary: z.unknown().optional(),
-    revoked: z.unknown().optional(),
-  }),
-});
+export const ComputePolicyReadSchema = ComputePolicySchema;
 
 export type ComputePolicy = z.infer<typeof ComputePolicySchema>;
 

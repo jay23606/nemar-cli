@@ -197,7 +197,46 @@ const releaseDiff = {
   refusals: [],
 };
 
+test("canary responses reject unknown verdicts, unknown outcomes and null image files", () => {
+  expect(
+    admin.ComputeCanaryVerdictSchema.safeParse({ verdict: "unknown", pairs: [] }).success,
+  ).toBe(false);
+  const response = { dry_run: true, image_file: "image.sif", pairs: [] };
+  expect(
+    admin.ComputeReleaseCanaryResponseSchema.safeParse({ ...response, image_file: null }).success,
+  ).toBe(false);
+  expect(
+    admin.ComputeReleaseCanaryResponseSchema.safeParse({
+      ...response,
+      pairs: [{ dataset_id: "nm000901", recipe: "nemar-floor", result: "unknown" }],
+    }).success,
+  ).toBe(false);
+});
+
 const VALID: Record<string, unknown> = {
+  ComputeCanaryVerdictSchema: {
+    verdict: "pending",
+    pairs: [
+      {
+        dataset_id: "nm000901",
+        recipe: "nemar-floor",
+        stamp_id: null,
+        state: null,
+        refusal_code: null,
+      },
+    ],
+  },
+  ComputeReleaseCanaryResponseSchema: {
+    dry_run: true,
+    image_file: "image.sif",
+    pairs: [{ dataset_id: "nm000901", recipe: "nemar-floor", result: "would_dispatch" }],
+  },
+  ComputeReleaseCandidateResponseSchema: {
+    dry_run: false,
+    version: 2,
+    pointer: releasePointer,
+    candidate: releasePointer.images.cuda,
+  },
   ComputeReleaseAdmitResponseSchema: { object: releaseObject, dry_run: false, created: true },
   ComputeReleaseShowResponseSchema: {
     object: releaseObject,

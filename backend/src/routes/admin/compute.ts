@@ -80,6 +80,7 @@ import {
   putPolicy,
 } from "../../services/compute-policy";
 import { computeStatus } from "../../services/compute-status";
+import { RELEASE_ERRORS } from "../../services/pipeline-release";
 import type { Bindings, Variables } from "../../types/bindings";
 import type { AdminRouter } from "./shared";
 
@@ -115,7 +116,9 @@ export const SENTENCES: Record<ComputeAdminErrorCode, string> = {
   already_moved: "That job's charge was moved already.",
   target_not_in_good_standing: "That account is deleted or not in good standing.",
   target_has_no_pool: "That account has no pool of the word the charge is in.",
-  release_pointer_changed: "Move the pipeline release through the release commands.",
+  release_pointer_changed:
+    "Change the pipeline release, canary or revocations through the release commands.",
+  release_revoked_while_current: RELEASE_ERRORS.release_revoked_while_current[1],
   policy_changed: POLICY_CHANGED_SENTENCE,
   partner_reservations_open:
     "This policy turns the partner contract off (freezing the open reservations counted in `open`) or changes what bound jobs are verified against (the jobs counted in `bound`). Send force_partner_off to do it anyway.",
@@ -431,11 +434,15 @@ export function registerComputeAdminRoutes(admin: AdminRouter): void {
         parsed.data.policy,
         parsed.data.note,
         "policy",
-        { forcePartnerOff: parsed.data.force_partner_off === true },
+        { forcePartnerOff: parsed.data.force_partner_off === true, protectReleaseSettings: true },
       );
       if (!result.ok) {
         if (result.code === "not_owner") return refuse(c, "owner_only");
-        if (result.code === "release_pointer_changed" || result.code === "policy_changed") {
+        if (
+          result.code === "release_pointer_changed" ||
+          result.code === "policy_changed" ||
+          result.code === "release_revoked_while_current"
+        ) {
           return refuse(c, result.code);
         }
         if (result.code === "partner_reservations_open") {
@@ -447,7 +454,8 @@ export function registerComputeAdminRoutes(admin: AdminRouter): void {
         if (result.code === "invalid_note") {
           return invalidBody(c, [{ path: "note", code: "invalid_string" }]);
         }
-        return invalidBody(c, result.issues);
+        if (result.code === "invalid_policy") return invalidBody(c, result.issues);
+        throw new Error("policy PUT received an inapplicable release refusal");
       }
       const written = await getPolicyVersion(c.env.DB, result.version);
       if (!written) throw new Error("a policy version that was just written could not be read");

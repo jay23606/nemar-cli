@@ -12,7 +12,6 @@ import {
   COMPUTE_IMAGE_DIGEST_RE,
   type ComputePolicy,
   PIPELINE_RELEASE_HASH_RE,
-  type PipelineReleasePointer,
 } from "../../../shared/contract/compute.js";
 import {
   MANIFEST_V0,
@@ -36,8 +35,19 @@ export type VerifiedRelease = ReleaseFacts & { readonly [verifiedReleaseBrand]: 
 
 export type CurrentRelease =
   | { kind: "fallback"; readonly [fallbackBrand]: true }
-  | ({ kind: "release"; pointer: PipelineReleasePointer } & ReleaseFacts)
+  | ({ kind: "release" } & ReleaseFacts)
   | { kind: "refused"; word: "release_unavailable" };
+
+type CandidateRefusal =
+  | "release_not_candidate"
+  | "release_revoked"
+  | "release_tuple_shared"
+  | "release_unknown"
+  | "release_flavor";
+type CandidateRelease =
+  | Extract<CurrentRelease, { kind: "release" }>
+  | { kind: "refused"; word: CandidateRefusal | "release_unavailable" };
+type DispatchRelease = CurrentRelease | CandidateRelease;
 
 function refused(
   digest: string,
@@ -85,7 +95,7 @@ async function resolveCurrentRelease(
   const { digest, manifest_sha256 } = pointer.images.cuda;
   const read = await verifiedObject(env, digest, (hash) => hash === manifest_sha256);
   if (read.kind === "refused") return { kind: "refused", word: "release_unavailable" };
-  return { ...read, kind: "release", pointer };
+  return { ...read, kind: "release" };
 }
 
 export async function currentRelease(env: ReleaseEnv): Promise<CurrentRelease> {
@@ -98,6 +108,82 @@ export async function currentReleaseWithPolicy(
 ): Promise<{ release: CurrentRelease; policy: ComputePolicy }> {
   const { policy } = await getPolicy(env.DB);
   return { release: await resolveCurrentRelease(env, policy), policy };
+}
+
+export async function candidateRelease(
+  env: ReleaseEnv,
+  policy: ComputePolicy,
+  digest: string,
+): Promise<CandidateRelease> {
+  const candidate = policy.pipelines.canary?.candidate;
+  if (policy.pipelines.revoked?.includes(digest))
+    return { kind: "refused", word: "release_revoked" };
+  if (candidate?.digest !== digest) return { kind: "refused", word: "release_not_candidate" };
+  const read = await verifiedObject(env, digest, (hash) => hash === candidate.manifest_sha256);
+  if (read.kind === "refused")
+    return {
+      kind: "refused",
+      word: read.word === "release_absent" ? "release_unknown" : "release_unavailable",
+    };
+  if (read.object.flavor !== "cuda") return { kind: "refused", word: "release_flavor" };
+  const conflict = await candidateTupleConflict(env, policy, read.manifest);
+  if (conflict) return { kind: "refused", word: conflict };
+  return { ...read, kind: "release" };
+}
+
+/** Stamps and derivative keys use the recipe tuple, so the candidate needs its own tuple. */
+export async function candidateTupleConflict(
+  env: Pick<ReleaseEnv, "COMPUTE_RECORDS">,
+  policy: ComputePolicy,
+  manifest: ReleaseManifest,
+) {
+  const canary = policy.pipelines.canary;
+  if (!canary) return null;
+  const current = await resolveCurrentRelease(env, policy);
+  if (current.kind === "refused") return current.word;
+  const baselines =
+    current.kind === "release" ? [fallbackManifest(), current.manifest] : [fallbackManifest()];
+  const { recipes, input } = canary;
+  for (const recipe of recipes) {
+    const offered = manifest.recipes[recipe];
+    if (!Object.hasOwn(manifest.recipes, recipe) || !offered?.inputs.includes(input)) continue;
+    if (
+      baselines.some(({ recipes: baseline }) => {
+        const entry = baseline[recipe];
+        return (
+          entry?.version === offered.version &&
+          entry.engine === offered.engine &&
+          entry.inputs.includes(input)
+        );
+      })
+    )
+      return "release_tuple_shared" as const;
+  }
+  return null;
+}
+
+export async function dispatchReleaseWithPolicy(
+  env: ReleaseEnv & Pick<Bindings, "COMPUTE_RUNTIME_IMAGE">,
+  digest?: string,
+  snapshot?: CurrentRelease,
+): Promise<{ release: DispatchRelease; policy: ComputePolicy }> {
+  const { policy } = await getPolicy(env.DB);
+  if (digest !== undefined) return { policy, release: await candidateRelease(env, policy, digest) };
+  const selected =
+    snapshot === undefined
+      ? policy.pipelines.release?.images.cuda.digest
+      : snapshot.kind === "release"
+        ? snapshot.object.image.digest
+        : undefined;
+  if (selected && policy.pipelines.revoked?.includes(selected))
+    return { policy, release: { kind: "refused", word: "release_revoked" } };
+  const release = snapshot ?? (await resolveCurrentRelease(env, policy));
+  if (release.kind === "fallback") {
+    const image = dispatchImage(env, release);
+    if (image.state === "ok" && policy.pipelines.revoked?.includes(image.digest))
+      return { policy, release: { kind: "refused", word: "release_revoked" } };
+  }
+  return { policy, release };
 }
 
 const FLOOR_PREPROCESS_STEPS = Object.freeze([
@@ -277,6 +363,7 @@ const PolicyBindingsSchema = z.object({
           images: z.object({ cuda: BindingImageSchema, cpu: BindingImageSchema.optional() }),
         })
         .optional(),
+      canary: z.object({ candidate: BindingImageSchema.optional() }).optional(),
     })
     .optional(),
 });
@@ -298,9 +385,10 @@ async function readBindings(db: D1Database): Promise<ReleaseBindings> {
       console.error(`[pipeline-release] policy_version_unreadable version=${row.version}`);
       continue;
     }
-    const images = parsed.data.pipelines?.release?.images;
-    if (!images) continue;
-    for (const { digest, manifest_sha256 } of Object.values(images)) {
+    const { release, canary } = parsed.data.pipelines ?? {};
+    for (const image of [release?.images.cuda, release?.images.cpu, canary?.candidate]) {
+      if (!image) continue;
+      const { digest, manifest_sha256 } = image;
       const hashes = pairs.get(digest) ?? new Set<string>();
       hashes.add(manifest_sha256);
       pairs.set(digest, hashes);

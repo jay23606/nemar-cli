@@ -14,6 +14,14 @@ import {
   type ComputeHarness,
   startComputeHarness,
 } from "../backend/test/helpers/compute-harness";
+import {
+  seedEegDataset,
+  seedPipelinesAccount,
+} from "../backend/test/helpers/compute-pipeline-fixture";
+import { insertJob } from "../backend/test/helpers/compute-user-seed";
+import { startGithubCompareStandin } from "../backend/test/helpers/github-compare-standin";
+import { CUDA_DIGEST, CUDA_REF } from "../backend/test/helpers/recipe-version-fixture";
+import { sizedServingIndex } from "../backend/test/helpers/serving-index-fixture";
 import { DEFAULT_COMPUTE_POLICY } from "../shared/contract/compute";
 import vectors from "../shared/contract/pipeline-manifest-vectors.v1.json";
 import {
@@ -36,10 +44,17 @@ const placement =
 let h: ComputeHarness;
 let configDir: string;
 const handle = makeComputeApp();
+const worker = () =>
+  h.env({
+    ENVIRONMENT: "development",
+    COMPUTE_ENABLED: "1",
+    COMPUTE_RUNNERS_ENABLED: "1",
+    COMPUTE_RUNTIME_IMAGE: CUDA_REF,
+  });
 const server = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
-  fetch: (req) => handle(req, h.env({ ENVIRONMENT: "test" })),
+  fetch: (req) => handle(req, worker()),
 });
 
 beforeAll(async () => {
@@ -117,7 +132,7 @@ test("release CLI previews admission and promotion, then reports committed polic
   expect(preview.stdout).toContain(placement);
   expect(preview.stdout).toContain(dryRun);
 
-  const promoted = await run(["release", "promote", digest, "--apply"]);
+  const promoted = await run(["release", "promote", digest, "--apply", "--accept"]);
   expect(promoted.exitCode, promoted.stderr).toBe(0);
   expect(promoted.stdout).toContain("Compute policy version 1 set.");
 
@@ -222,7 +237,7 @@ test("admit --sif prints the manifest release and show prints the signed SIF ref
   expect(preview.stdout).toContain(`${hex}.sif`);
 }, 15_000);
 
-test("promote --accept --apply writes a policy after an owner-class refusal", async () => {
+test("promote --accept --apply accepts the canary and owner-class changes", async () => {
   const vector = vectors.valid.find(({ name }) => name === "v0.1.12_two_recipes");
   if (!vector) throw new Error("two-recipe vector missing");
   const path = join(configDir, "floor-only.json");
@@ -244,7 +259,7 @@ test("promote --accept --apply writes a policy after an owner-class refusal", as
   const refused = await run(["release", "promote", digest, "--apply"]);
   expect(refused.exitCode).toBe(1);
   expect(refused.stderr).toContain(
-    "Accept the owner-class changes with --accept to promote this release.",
+    "The canary has not passed. Use --accept to promote this release anyway.",
   );
   expect(refused.stderr).toContain("nemar-ica: pipeline_removed (owner)");
   const accepted = await run(["release", "promote", digest, "--accept", "--apply"]);
@@ -255,7 +270,7 @@ test("promote --accept --apply writes a policy after an owner-class refusal", as
 test("release clear in text mode saves only policy JSON to stdout", async () => {
   const created = await run(["release", ...admit, "--apply"]);
   expect(created.exitCode, created.stderr).toBe(0);
-  const promoted = await run(["release", "promote", digest, "--apply"]);
+  const promoted = await run(["release", "promote", digest, "--apply", "--accept"]);
   expect(promoted.exitCode, promoted.stderr).toBe(0);
   const preview = await run(["release", "clear"]);
   expect(preview.exitCode, preview.stderr).toBe(0);
@@ -269,4 +284,131 @@ test("release clear in text mode saves only policy JSON to stdout", async () => 
   const set = await run(["policy", "set", "--file", path]);
   expect(set.exitCode, set.stderr).toBe(0);
   expect(set.stdout).toContain("version 3");
+}, 30_000);
+
+test("canary previews both pairs without writes and show explains a pending promotion", async () => {
+  const created = await run(["release", ...admit, "--apply"]);
+  expect(created.exitCode, created.stderr).toBe(0);
+  const datasets = ["nm000901", "nm000902"];
+  const candidateArgs = [
+    "release",
+    "candidate",
+    digest,
+    "--dataset",
+    ...datasets,
+    "--recipe",
+    "nemar-floor",
+    "--input",
+    "zarr",
+  ];
+  const versions = () => h.db.query("SELECT version FROM compute_policy").all();
+  const before = versions();
+  const dryCandidate = await run(candidateArgs);
+  expect(dryCandidate.exitCode, dryCandidate.stderr).toBe(0);
+  expect(dryCandidate.stdout).toContain(dryRun);
+  expect(versions()).toEqual(before);
+  const bound = await run([...candidateArgs, "--apply"]);
+  expect(bound.exitCode, bound.stderr).toBe(0);
+  const preview = await run(["release", "canary", digest], "admin");
+  expect(preview.exitCode, preview.stderr).toBe(0);
+  expect(preview.stdout).toContain(`${hex}.sif`);
+  expect(preview.stdout).toContain(placement);
+  expect(preview.stdout).toContain(dryRun);
+  for (const id of datasets) expect(preview.stdout).toContain(`${id} nemar-floor`);
+  expect(h.db.query("SELECT id FROM compute_pipeline_stamps").all()).toEqual([]);
+  expect(h.db.query("SELECT id FROM compute_jobs").all()).toEqual([]);
+  const shown = await run(["release", "show", digest], "admin");
+  expect(shown.exitCode, shown.stderr).toBe(0);
+  expect(shown.stdout).toContain("Canary: pending");
+  for (const id of datasets) expect(shown.stdout).toContain(`${id} nemar-floor no stamp`);
+  const refused = await run(["release", "promote", digest, "--apply"]);
+  expect(refused.exitCode).toBe(1);
+  expect(refused.stderr).toContain(
+    "The canary has not passed. Use --accept to promote this release anyway.",
+  );
+  expect(versions()).toEqual([{ version: 1 }]);
+
+  const listed = await run(["release", "list"], "admin");
+  expect(listed.exitCode, listed.stderr).toBe(0);
+  expect(listed.stdout.split("\n").find((line) => line.startsWith(digest))).toMatch(/ pending$/);
+
+  const commit = "0123456789abcdef0123456789abcdef01234567";
+  const seams = globalThis as { NEMAR_GITHUB_API_URL?: string; NEMAR_ZARR_INDEX_BASE?: string };
+  const previous = { github: seams.NEMAR_GITHUB_API_URL, index: seams.NEMAR_ZARR_INDEX_BASE };
+  const github = startGithubCompareStandin();
+  seams.NEMAR_GITHUB_API_URL = github.url;
+  seams.NEMAR_ZARR_INDEX_BASE = github.indexBase;
+  try {
+    await seedPipelinesAccount(worker());
+    for (const id of datasets) {
+      await seedEegDataset(worker(), id);
+      github.tag(id, "v1.0.0", commit);
+      github.index(id, sizedServingIndex(commit));
+      h.db.run(
+        "UPDATE datasets SET zarr_source_commit = ?, zarr_status = 'ready', zarr_store_count = 3 WHERE dataset_id = ?",
+        [commit, id],
+      );
+    }
+    h.db.run(`CREATE TEMP TRIGGER fail_canary_stamp BEFORE INSERT ON compute_pipeline_stamps
+      BEGIN SELECT RAISE(ABORT, 'canary stamp write failed'); END`);
+    const appliedArgs = ["release", "canary", digest, "--apply"];
+    const stopped = await run([...appliedArgs, "--json"], "admin");
+    expect(stopped.exitCode, stopped.stderr).toBe(1);
+    expect(JSON.parse(stopped.stdout)).toMatchObject({
+      stopped: true,
+      pairs: [
+        { dataset_id: datasets[0], result: "run_failed" },
+        { dataset_id: datasets[1], result: "not_tried" },
+      ],
+    });
+    const text = await run(appliedArgs, "admin");
+    expect(text.exitCode, text.stderr).toBe(1);
+    expect(text.stdout).toContain(`${datasets[0]} nemar-floor run_failed`);
+    expect(text.stdout).toContain(`${datasets[1]} nemar-floor not_tried`);
+    h.db.run("DROP TRIGGER fail_canary_stamp");
+
+    const applied = await run(["release", "canary", digest, "--apply", "--json"], "admin");
+    expect(applied.exitCode, applied.stderr).toBe(0);
+    const { pairs } = JSON.parse(applied.stdout);
+    expect(pairs).toMatchObject(
+      datasets.map((dataset_id) => ({
+        dataset_id,
+        result: "waiting_for_runner",
+        job_id: expect.any(String),
+      })),
+    );
+    expect(h.db.query("SELECT image_digest FROM compute_jobs").all()).toEqual([
+      { image_digest: digest },
+      { image_digest: digest },
+    ]);
+  } finally {
+    github.stop();
+    seams.NEMAR_GITHUB_API_URL = previous.github;
+    seams.NEMAR_ZARR_INDEX_BASE = previous.index;
+  }
+}, 30_000);
+
+test("CLI revocation previews, applies, explains a refused pipeline run and counts waiting jobs", async () => {
+  const owner = h.db.query<{ id: number }, []>("SELECT id FROM users WHERE role = 'owner'").get();
+  if (!owner) throw new Error("missing fixture owner");
+  const waiting = insertJob(h.db, { state: "created", source: "pipeline", account_id: owner.id });
+  h.db.run("UPDATE compute_jobs SET image_digest = ? WHERE id = ?", [CUDA_DIGEST, waiting]);
+  const preview = await run(["release", "revoke", CUDA_DIGEST, "--json"]);
+  expect(preview.exitCode, preview.stderr).toBe(0);
+  expect(JSON.parse(preview.stdout)).toMatchObject({
+    dry_run: true,
+    policy: { pipelines: { revoked: [CUDA_DIGEST] } },
+  });
+  expect(h.db.query("SELECT version FROM compute_policy").all()).toEqual([]);
+  const revoked = await run(["release", "revoke", CUDA_DIGEST, "--apply"]);
+  expect(revoked.exitCode, revoked.stderr).toBe(0);
+  const refused = await run(
+    ["pipeline", "run", "nemar-floor", "--dataset", "nm000901", "--executor", "runner"],
+    "admin",
+  );
+  expect(refused.exitCode).toBe(1);
+  expect(refused.stdout).toContain("This image digest is revoked. Nothing was dispatched.");
+  const clear = await run(["release", "clear", "--apply"]);
+  expect(clear.exitCode).toBe(1);
+  expect(clear.stderr).toContain("Waiting jobs of revoked images: 1.");
 }, 30_000);
