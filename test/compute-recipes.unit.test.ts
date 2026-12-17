@@ -242,19 +242,30 @@ describe("the registry", () => {
   });
 });
 
+type ImagePrint = { provenance: string; image: string; version: unknown };
+
 /** The recorded image print, retained as a version 0 manifest fixture. */
 const IMAGE_VERSION = JSON.parse(
   readFileSync(join(import.meta.dir, "fixtures", "nemar-recipe-version.json"), "utf8"),
-) as { provenance: string; image: string; version: unknown };
+) as ImagePrint;
 const V012_CPU_DIGEST = "8fd1328b6454dbb6d3d9fc334808a5f9617165c92c82db91a03bad6ba19217ef";
 
-function expectFrozenManifest(text: string) {
+/**
+ * What the released nemar-process v0.1.14 CPU image reports as `nemar-recipe version`, the image
+ * `COMPUTE_RUNTIME_IMAGE` is repinned to. The frozen table's current tuples are copied from it.
+ */
+const RELEASED_IMAGE_VERSION = JSON.parse(
+  readFileSync(join(import.meta.dir, "fixtures", "nemar-recipe-version-v0.1.14.json"), "utf8"),
+) as ImagePrint;
+const V014_CPU_DIGEST = "a83873071da18cc494a35f95808ebe9b242726a2a311779b74c719d42f843f93";
+
+/** The print parses as a version 0 manifest whose every recipe is the frozen release at `version`. */
+function expectFrozenManifest(text: string, version: "1.0.0-b6" | "1.0.0-b7") {
   const parsed = parseManifestV0(text);
   if (!parsed.ok) throw new Error(`Invalid version 0 print: ${parsed.field}`);
   const expected = Object.fromEntries(
     frozenRecipes.map((release) => {
       const { name } = release;
-      const version = "1.0.0-b6";
       return [
         name,
         {
@@ -616,7 +627,16 @@ describe("the frozen release values match the image prints", () => {
       "the v0.1.12 print, whose b6 tuples are the frozen table's retired entries",
     );
     expect(IMAGE_VERSION.image).toMatch(new RegExp(`@sha256:${V012_CPU_DIGEST}$`));
-    expectFrozenManifest(JSON.stringify(IMAGE_VERSION.version));
+    expectFrozenManifest(JSON.stringify(IMAGE_VERSION.version), "1.0.0-b6");
+  });
+
+  test("the released v0.1.14 image prints the frozen table's current versions, engine, inputs and checkpoint maps (MUTATION: one printed version one step off)", () => {
+    expect(RELEASED_IMAGE_VERSION.provenance).toContain("from the v0.1.14 SIF verbatim");
+    expect(RELEASED_IMAGE_VERSION.image).toMatch(new RegExp(`@sha256:${V014_CPU_DIGEST}$`));
+    // The image is not behind the registry: every frozen recipe's current version is the printed one.
+    for (const release of frozenRecipes)
+      expect([release.name, release.version]).toEqual([release.name, "1.0.0-b7"]);
+    expectFrozenManifest(JSON.stringify(RELEASED_IMAGE_VERSION.version), "1.0.0-b7");
   });
 
   test("the captured v0.1.12 print matches the frozen maps for its retired b6 recipes", () => {
@@ -624,7 +644,7 @@ describe("the frozen release values match the image prints", () => {
       join(import.meta.dir, "fixtures/pipeline-release/v0.1.12-cpu.print.txt"),
       "utf8",
     );
-    expectFrozenManifest(text);
+    expectFrozenManifest(text, "1.0.0-b6");
   });
 
   test("nemar-ica's engine names no device: the device is the run's", () => {
