@@ -10,6 +10,7 @@ import { resultsLauncherKey, resultsOutputKey } from "../../shared/contract/comp
 import { PROGRESS_FORMAT, type Progress } from "../../shared/contract/compute-progress";
 import { DERIVATIVE_HOST_PROXY_MOUNT } from "../../shared/contract/derivative-host";
 import { inputDigestV2 } from "../../shared/contract/derivatives";
+import vectors from "../../shared/contract/pipeline-manifest-vectors.v1.json";
 import {
   FIRST_PARTY_IMAGE_REPOSITORY,
   type PipelineReleaseObject,
@@ -383,6 +384,130 @@ test("the promoted unseen tuple is claimed and sync accepts its finished record"
   expect(
     (await pipelineCoverage(env, 1)).recipes.find((recipe) => recipe.recipe === FLOOR),
   ).toMatchObject({ recipe_version: actual.version, covered: 1 });
+});
+
+async function promoteWithTerminalExit() {
+  const vector = vectors.valid.find(({ name }) => name === "v0.1.12_two_recipes");
+  if (!vector) throw new Error("missing version 1 CUDA manifest vector");
+  const manifest = JSON.parse(vector.text);
+  const entry = manifest.pipelines.find(({ id }: { id: string }) => id === FLOOR);
+  entry.terminal_exits = { "5": "nothing_to_process" };
+  const admitted = await post("releases", {
+    image: imageRef(D2),
+    manifest: JSON.stringify(manifest),
+    sif_digest: D3,
+    apply: true,
+  });
+  expect(admitted.status).toBe(200);
+  const object = PipelineReleaseObjectSchema.parse(admitted.body.object);
+  await pointer("promote", D2);
+  return object;
+}
+
+const endJob = (jobId: string, exit: number, detail = "entry_failed", state = "failed") =>
+  sql(
+    "UPDATE compute_jobs SET state = ?1, ended_at = datetime('now'), failure_code = ?2, failure_detail = ?3, entry_exit_code = ?4 WHERE id = ?5",
+    state,
+    state === "failed" ? "runtime_error" : null,
+    state === "failed" ? detail : null,
+    state === "failed" ? exit : null,
+    jobId,
+  );
+
+test("sync uses the bound version 1 terminal exits and the unbound compiled exits", async () => {
+  await fundPipelines(env);
+  const fallback = await run(await dataset());
+  await promoteWithTerminalExit();
+  const released = await run(await dataset());
+  expect(await job(released.jobId)).toMatchObject({ image_digest: D2 });
+
+  await endJob(fallback.jobId, 5);
+  await endJob(released.jobId, 5);
+  expect(await syncPipelineStamps(env)).toMatchObject({ failed: 2, later: 0 });
+  expect(await stamp(fallback.stampId)).toMatchObject({
+    state: "failed",
+    refusal_code: "runtime_error",
+  });
+  expect(await stamp(released.stampId)).toMatchObject({
+    state: "failed",
+    refusal_code: NOTHING_TO_PROCESS_WORD,
+  });
+});
+
+test.each([
+  ["cancelled", "entry_failed", "job_cancelled"],
+  ["failed", "image_missing", "image_missing"],
+  ["failed", "image_unverified", "image_unverified"],
+])(
+  "sync classifies a %s job with %s before reading its deleted release",
+  async (state, detail, word) => {
+    await promoteWithTerminalExit();
+    const { jobId, stampId } = await run(await dataset());
+    await endJob(jobId, 3, detail, state);
+    await fx.harness.records.delete(releaseObjectKey(D2));
+
+    const logs = await logged(async () => {
+      expect(await syncPipelineStamps(env)).toMatchObject({ failed: 1, later: 0 });
+    });
+    expect(await stamp(stampId)).toMatchObject({ state: "failed", refusal_code: word });
+    // Progress reconciliation independently attempts one read after the stamp closes.
+    expect(
+      logs.filter((line) => line === `[pipeline-release] release_absent digest=${D2}`),
+    ).toHaveLength(1);
+  },
+);
+
+test.each(["absent", "tampered", "schema-unreadable"] as const)(
+  "sync ends the failed job with its own failure code when the bound release is %s",
+  async (fault) => {
+    const release = await promoteWithTerminalExit();
+    const { jobId, stampId } = await run(await dataset());
+    await endJob(jobId, 3);
+    if (fault === "absent") await fx.harness.records.delete(releaseObjectKey(D2));
+    else if (fault === "tampered") await tamper(release);
+    else await fx.harness.records.put(releaseObjectKey(D2), "{}");
+
+    expect(await syncPipelineStamps(env)).toMatchObject({ failed: 1, later: 0 });
+    expect(await stamp(stampId)).toMatchObject({ state: "failed", refusal_code: "runtime_error" });
+  },
+);
+
+test("sync keeps the failed job's stamp open after a retryable release read failure", async () => {
+  await promoteWithTerminalExit();
+  const { jobId, stampId } = await run(await dataset());
+  await endJob(jobId, 5);
+
+  const logs = await logged(async () => {
+    expect(await syncPipelineStamps({ ...env, COMPUTE_RECORDS: undefined })).toMatchObject({
+      failed: 0,
+      later: 1,
+    });
+  });
+  expect(logs).toContainEqual(expect.stringContaining(`sync_later stamp=${stampId}`));
+  expect(await stamp(stampId)).toMatchObject({ state: "dispatched", refusal_code: null });
+  expect(await syncPipelineStamps(env)).toMatchObject({ failed: 1, later: 0 });
+  expect(await stamp(stampId)).toMatchObject({
+    state: "failed",
+    refusal_code: NOTHING_TO_PROCESS_WORD,
+  });
+});
+
+test("sync uses the compiled terminal exits when the bound manifest names another recipe version", async () => {
+  await promoteWithTerminalExit();
+  const { jobId, stampId } = await run(await dataset());
+  expect((await stamp(stampId))?.recipe_version).not.toBe(floor.version);
+  await sql(
+    "UPDATE compute_pipeline_stamps SET recipe_version = ?1 WHERE id = ?2",
+    floor.version,
+    stampId,
+  );
+  await endJob(jobId, 3);
+
+  expect(await syncPipelineStamps(env)).toMatchObject({ failed: 1, later: 0 });
+  expect(await stamp(stampId)).toMatchObject({
+    state: "failed",
+    refusal_code: NOTHING_TO_PROCESS_WORD,
+  });
 });
 
 test("the tuple hold follows its image through promote, rollback and clear", async () => {
