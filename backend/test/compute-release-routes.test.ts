@@ -86,14 +86,17 @@ async function call(
 }
 
 /**
- * A release word is answered with the shared table's status and sentence. Two are worded elsewhere: the
- * compute gate answers `owner_only` before a release route runs, and `release_exists` names who admitted it.
+ * A release word is answered with the shared table's status and sentence (`owner_only` from the compute gate
+ * too). The one other wording is `release_exists` when another account admitted the digest: it names who.
  */
 function refuse(result: Awaited<ReturnType<typeof call>>, status: number, code: string) {
   expect([result.status, result.body.code]).toEqual([status, code]);
   if (isPipelineReleaseRefusal(code)) {
     expect(status).toBe(PIPELINE_RELEASE_REFUSALS[code].status);
-    if (code !== "owner_only" && code !== "release_exists")
+    const admittedByAnother =
+      code === "release_exists" &&
+      /^This image digest was admitted by another (owner|user)\.$/.test(String(result.body.error));
+    if (!admittedByAnother)
       expect([code, result.body.error]).toEqual([code, PIPELINE_RELEASE_REFUSALS[code].sentence]);
   }
 }

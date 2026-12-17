@@ -41,7 +41,8 @@ import {
  * route that sends its word, so it says nothing about a dispatch a release command never makes.
  */
 export const PIPELINE_RELEASE_REFUSALS = {
-  owner_only: { status: 403, sentence: "Only an owner can change a release." },
+  /** The compute gate's answer to a non-owner, and the policy insert's when its own owner check refuses. */
+  owner_only: { status: 403, sentence: "Only an owner can do that." },
   invalid_body: { status: 400, sentence: "The release request body is invalid." },
   invalid_recompute: { status: 400, sentence: INVALID_PIPELINE_RECOMPUTE },
   invalid_digest: {

@@ -92,7 +92,7 @@ export const SENTENCES: Record<ComputeAdminErrorCode, string> = {
   idempotency_key_required: "An Idempotency-Key header is required.",
   idempotency_key_invalid: "Idempotency-Key is 8 to 100 letters, digits or . _ -.",
   idempotency_conflict: "That Idempotency-Key was used for a different request.",
-  owner_only: "Only an owner can do that.",
+  owner_only: PIPELINE_RELEASE_REFUSALS.owner_only.sentence,
   account_not_found: "There is no such account.",
   pool_not_found: "There is no such pool.",
   would_go_negative: "That would make a stored total negative, so nothing was written.",

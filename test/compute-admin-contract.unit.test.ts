@@ -885,11 +885,16 @@ describe("compute-admin: the words and constants", () => {
     }
     for (const word of ["", "release", "policy_changed", "__proto__", "toString"])
       expect([word, admin.isPipelineReleaseRefusal(word)]).toEqual([word, false]);
-    // No source file keeps its own copy of a sentence: each one is written once, in shared/.
+    // No compute source file keeps its own copy of a sentence: each one is written once, in shared/.
+    // Only compute, pipeline and release files are read: another subsystem may say "Only an owner can do
+    // that." in its own words (the mail routes do).
     const sources = ["src", "backend/src", "shared"].flatMap((dir) =>
-      [...new Bun.Glob("**/*.ts").scanSync({ cwd: join(import.meta.dir, "..", dir) })].map(
-        (file) => [`${dir}/${file}`, readFileSync(join(import.meta.dir, "..", dir, file), "utf8")],
-      ),
+      [...new Bun.Glob("**/*.ts").scanSync({ cwd: join(import.meta.dir, "..", dir) })]
+        .filter((file) => /compute|pipeline|release/.test(file))
+        .map((file) => [
+          `${dir}/${file}`,
+          readFileSync(join(import.meta.dir, "..", dir, file), "utf8"),
+        ]),
     );
     for (const { sentence } of Object.values(release)) {
       const holders = sources.filter(([, text]) => text.includes(sentence)).map(([file]) => file);
