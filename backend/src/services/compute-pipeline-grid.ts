@@ -3,8 +3,8 @@
  * columns, each cell `passed/total` with a mark, like the legacy `pipeline_status_all.csv`; a coverage card
  * per recipe with a daily failure trend; and the drill-down of one run to the failures its checkpoints list.
  *
- * Read only. Nothing here writes, syncs, reconciles or reads R2: a caller that wants the stamps brought up
- * to date first calls `syncPipelineStamps` (the route does so only when asked). What a run shows is worked
+ * Read only. The release resolver reads the manifests. A caller that wants the stamps brought up to date
+ * first calls `syncPipelineStamps` (the route does so only when asked). What a run shows is worked
  * out in SQL by `PIPELINE_RUN_STATUS_SQL` (equal to `pipelineRunStatus`), so it can be filtered, paged and
  * counted; what a cell shows is `pipelineCellMark`.
  *
@@ -24,8 +24,9 @@ import {
   pipelineCellMark,
 } from "../../../shared/compute-checkpoints.js";
 import {
-  COMPUTE_RECIPES,
   type ComputeRecipe,
+  RECIPE_TRAITS,
+  type RecipeTraits,
   STANDARD_CHECKPOINTS,
   STORED_CHECKPOINT,
   declaredCheckpoints,
@@ -53,6 +54,34 @@ import {
 } from "./compute-pipeline-eligibility.js";
 import { NOT_HOLD_STAMP_SQL, PIPELINE_RUN_STATUS_SQL } from "./compute-pipeline-progress.js";
 import { isNonProductionEnv } from "./environment.js";
+import {
+  type CurrentRelease,
+  currentRelease,
+  effectiveRecipe,
+  resolveRunCheckpointMap,
+} from "./pipeline-release-resolve.js";
+
+export class PipelineGridRefusal extends Error {
+  constructor(
+    readonly code:
+      | "recipe_unknown"
+      | "release_unavailable"
+      | "recipe_not_in_release"
+      | "release_recipe_mismatch",
+  ) {
+    super(code);
+  }
+}
+
+function gridRecipe(name: string, current: CurrentRelease): ComputeRecipe {
+  if (current.kind === "refused") throw new PipelineGridRefusal(current.word);
+  const recipe = effectiveRecipe(name, current);
+  if (recipe === null)
+    throw new PipelineGridRefusal(
+      current.kind === "fallback" ? "recipe_unknown" : "recipe_not_in_release",
+    );
+  return recipe;
+}
 
 // --- The statements ----------------------------------------------------------------------------------------
 
@@ -220,7 +249,7 @@ export const RUN_DETAIL_SQL = `SELECT s.id AS stamp_id, s.dataset_id AS dataset_
        j.state AS job_state, j.executor AS executor, j.runner_id AS runner_id, rn.name AS runner_name,
        s.checkpoint AS checkpoint, s.reported_at AS reported_at, s.reports AS reports,
        s.reconciled_at AS reconciled_at, s.outcome AS outcome, s.disagreement AS disagreement,
-       s.declared AS declared,
+       s.declared AS declared, j.image_digest AS image_digest,
        ${PIPELINE_RUN_STATUS_SQL} AS status
   FROM compute_pipeline_stamps s
   LEFT JOIN compute_jobs j ON j.id = s.job_id
@@ -277,7 +306,7 @@ interface CellRead {
 
 /** What the grid is filtered by. Every value is checked by the route before it is bound. */
 export interface GridFilter {
-  recipe: ComputeRecipe;
+  recipe: RecipeTraits;
   recipeVersion?: string;
   executor?: string;
   runner?: string;
@@ -376,11 +405,11 @@ export async function recipeSummary(
 
 /** A page of the grid, its totals over the whole filtered set, the recipe's summary and its facets. */
 export async function pipelineGrid(
-  env: Pick<Bindings, "DB" | "ENVIRONMENT">,
+  env: Pick<Bindings, "DB" | "ENVIRONMENT" | "COMPUTE_RECORDS">,
   filter: GridFilter,
 ): Promise<ComputePipelineGridResponse> {
   const st = gridStatements(env);
-  const recipe = filter.recipe;
+  const recipe = gridRecipe(filter.recipe.name, await currentRelease(env));
   const runFilter =
     filter.recipeVersion !== undefined ||
     filter.executor !== undefined ||
@@ -485,15 +514,22 @@ export function trendDays(today: string, days: number): string[] {
 
 /** Every registry recipe's coverage, with the daily failure trend over `days` (zero-filled). */
 export async function pipelineCoverage(
-  env: Pick<Bindings, "DB" | "ENVIRONMENT">,
+  env: Pick<Bindings, "DB" | "ENVIRONMENT" | "COMPUTE_RECORDS">,
   days: number,
 ): Promise<ComputePipelineCoverageResponse> {
   const clock = await env.DB.prepare(CLOCK_SQL).first<{ now: string; today: string }>();
   const today = clock?.today ?? new Date().toISOString().slice(0, 10);
   const span = trendDays(today, days);
   const from = span[0] ?? today;
+  const current = await currentRelease(env);
+  if (current.kind === "refused") throw new PipelineGridRefusal(current.word);
+  const names = new Set(RECIPE_TRAITS.map(({ name }) => name));
+  if (current.kind === "release")
+    for (const name of Object.keys(current.manifest.recipes)) names.add(name);
   const recipes = await Promise.all(
-    COMPUTE_RECIPES.map(async (recipe) => {
+    Array.from(names, async (name) => {
+      const recipe = effectiveRecipe(name, current);
+      if (recipe === null) return { recipe: name, offered: false as const };
       const [summary, trend] = await Promise.all([
         recipeSummary(env, recipe),
         env.DB.prepare(TREND_SQL)
@@ -503,6 +539,7 @@ export async function pipelineCoverage(
       const byDay = new Map(trend.results.map((t) => [t.day, t]));
       return {
         ...summary,
+        offered: true as const,
         trend: span.map((at) => {
           const t = byDay.get(at);
           return { at, value: t?.failed ?? 0, total: t?.ended ?? 0 };
@@ -520,6 +557,7 @@ const FailureListSchema = z.array(ProgressFailureSchema).max(PROGRESS_MAX_FAILUR
 interface RunDetailRead extends GridRowRead {
   recipe: string;
   declared: string | null;
+  image_digest: string | null;
 }
 
 interface RunRowRead {
@@ -548,30 +586,45 @@ function readFailures(text: string): z.infer<typeof FailureListSchema> | null {
   }
 }
 
-/** The declared order a run recorded, else the registry's for the recipe, else the standard order. */
-function declaredOrder(declared: string | null, recipe: string): string[] {
-  if (declared !== null) {
+/** The recorded order, then the run's release order, then the standard order for an unknown map. */
+async function declaredOrder(
+  env: Pick<Bindings, "DB" | "COMPUTE_RECORDS">,
+  run: RunDetailRead,
+): Promise<string[]> {
+  const resolved = await resolveRunCheckpointMap(env, {
+    recipe: run.recipe,
+    version: run.recipe_version ?? "",
+    imageDigest: run.image_digest,
+  });
+  if (resolved.kind === "release_recipe_mismatch") {
+    console.warn(`[compute-pipeline-grid] release_recipe_mismatch stamp=${run.stamp_id}`);
+    throw new PipelineGridRefusal("release_recipe_mismatch");
+  }
+  if (run.declared !== null) {
     try {
-      const list = JSON.parse(declared);
+      const list = JSON.parse(run.declared);
       if (Array.isArray(list) && list.every((x) => typeof x === "string")) return list;
     } catch {
-      /* fall through to the registry */
+      /* fall through to the run's release */
     }
   }
-  const entry = COMPUTE_RECIPES.find((r) => r.name === recipe);
-  return entry ? declaredCheckpoints(entry) : [...STANDARD_CHECKPOINTS];
+  if (resolved.kind === "refused") throw new PipelineGridRefusal("release_unavailable");
+  return resolved.kind === "map"
+    ? declaredCheckpoints({ checkpoints: resolved.map })
+    : [...STANDARD_CHECKPOINTS];
 }
 
 /** One run's checkpoints and the failures each lists, or null when there is no such stamp. */
 export async function pipelineRunDetail(
-  db: D1Database,
+  env: Pick<Bindings, "DB" | "COMPUTE_RECORDS">,
   stampId: number,
 ): Promise<ComputePipelineRunDetailResponse | null> {
+  const db = env.DB;
   const run = await db.prepare(RUN_DETAIL_SQL).bind(stampId).first<RunDetailRead>();
   if (!run) return null;
   const rows = (await db.prepare(RUN_ROWS_SQL).bind(stampId).all<RunRowRead>()).results;
   const byCheckpoint = new Map(rows.map((r) => [r.checkpoint, r]));
-  const order = declaredOrder(run.declared, run.recipe);
+  const order = await declaredOrder(env, run);
   for (const r of rows) if (!order.includes(r.checkpoint)) order.push(r.checkpoint);
   const runReconciled = run.reconciled_at !== null;
   const codes = new Map<string, { checkpoint: string; code: string; count: number }>();

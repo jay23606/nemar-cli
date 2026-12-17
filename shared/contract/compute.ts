@@ -1096,6 +1096,43 @@ const ComputeRunnersPolicySchema = z
 
 export type ComputeRunnersPolicy = z.infer<typeof ComputeRunnersPolicySchema>;
 
+export const PIPELINE_RELEASE_LABEL_RE = /^[0-9A-Za-z._+-]{1,64}$/;
+export const PIPELINE_RELEASE_HASH_RE = /^[0-9a-f]{64}$/;
+const pipelineReleaseImage = z
+  .object({
+    digest: z.string().regex(COMPUTE_IMAGE_DIGEST_RE),
+    manifest_sha256: z.string().regex(PIPELINE_RELEASE_HASH_RE),
+  })
+  .strict();
+export const PipelineCanarySettingsSchema = z
+  .object({
+    datasets: z.array(z.string().regex(COMPUTE_DATASET_ID_RE)).min(1).max(10),
+    recipes: z
+      .array(z.string().regex(/^[a-z0-9-]{1,64}$/))
+      .min(1)
+      .max(8),
+    input: z.enum(["zarr", "bids"]),
+  })
+  .strict();
+export type PipelineCanarySettings = z.infer<typeof PipelineCanarySettingsSchema>;
+const pipelineCanary = PipelineCanarySettingsSchema.extend({
+  candidate: pipelineReleaseImage.optional(),
+});
+export const PipelineRecomputeSchema = z.enum(["none", "new", "all"]);
+export type PipelineRecompute = z.infer<typeof PipelineRecomputeSchema>;
+export const DEFAULT_PIPELINE_RECOMPUTE = "new" satisfies PipelineRecompute;
+export const INVALID_PIPELINE_RECOMPUTE = "Use --recompute none, new or all.";
+
+const PipelineReleasePointerSchema = z
+  .object({
+    provider: z.literal("nemar"),
+    release: z.string().regex(PIPELINE_RELEASE_LABEL_RE),
+    images: z.object({ cuda: pipelineReleaseImage, cpu: pipelineReleaseImage.optional() }).strict(),
+    recompute: PipelineRecomputeSchema.optional(),
+  })
+  .strict();
+export type PipelineReleasePointer = z.infer<typeof PipelineReleasePointerSchema>;
+
 /**
  * Everything the owner sets without a deploy, validated strictly on every write
  * (`nemar admin compute policy set`, owner only, audited). A partition that has a ceiling here is
@@ -1121,6 +1158,13 @@ export const ComputePolicySchema = z
       .object({
         dailyJobCap: safeInt(0, 100_000),
         maxLiveJobs: z.object({ cpu: safeInt(0, 1000), gpu: safeInt(0, 1000) }).strict(),
+        /**
+         * Dispatch uses CUDA for every recipe (owner, 2026-11-27). CPU is recorded only.
+         * A pre-release Worker without the forward-read shim finds a policy with this key unreadable.
+         */
+        release: PipelineReleasePointerSchema.optional(),
+        canary: pipelineCanary.optional(),
+        revoked: z.array(z.string().regex(COMPUTE_IMAGE_DIGEST_RE)).max(64).optional(),
       })
       .strict(),
     clients: z.record(z.string().regex(CLIENT_ID_RE), ComputeClientCapsSchema),
@@ -1209,15 +1253,17 @@ export const ComputePolicySchema = z
   .strict();
 
 /**
- * Keep stored policies readable after a rollback from 0.10.78 (owner decision Q5, 2026-12-15).
- * Readers discard these three keys. Writes deliberately use the strict ComputePolicySchema.
+ * Reads provider and publication settings written by 0.10.79 and later Workers.
+ * A 0.10.78 policy write drops `pipelines.providers` and unknown members of `pipelines.release`
+ * written by a later Worker. Re-apply those settings after rolling forward.
  */
 export const ComputePolicyReadSchema = ComputePolicySchema.extend({
-  pipelines: ComputePolicySchema.shape.pipelines.extend({
-    release: z.unknown().optional(),
-    canary: z.unknown().optional(),
-    revoked: z.unknown().optional(),
-  }),
+  pipelines: ComputePolicySchema.shape.pipelines
+    .extend({
+      providers: z.unknown().optional(),
+      release: PipelineReleasePointerSchema.strip().optional(),
+    })
+    .transform(({ providers: _providers, ...pipelines }) => pipelines),
 });
 
 export type ComputePolicy = z.infer<typeof ComputePolicySchema>;

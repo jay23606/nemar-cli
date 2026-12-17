@@ -54,9 +54,11 @@ import {
   type ComputeRecipe,
   INPUT_DIGEST_SCHEME_V3,
   NOTHING_TO_PROCESS_WORD,
+  RECIPE_TRAITS,
   type RecipeExecutor,
   type RecipeInput,
   type RecipeRecord,
+  type RecipeTraits,
   type ZarrCommitAttestation,
   defaultInput,
   findRecipe,
@@ -73,6 +75,7 @@ import {
   recipeServingIndexAttestationArguments,
   recipeSignalBytes,
   recipeSourceCommitArguments,
+  recipeTraits,
   recipeZarrArguments,
   recipeZarrBase,
   stampInputFields,
@@ -84,18 +87,21 @@ import {
 } from "../../../shared/contract/compute-admin.js";
 import { SERVING_INDEX_CONTAINER_PATH } from "../../../shared/contract/compute-launch.js";
 import {
+  COMPUTE_DATA_TAG_MAX,
   type ComputePolicy,
   type ComputePool,
   JobSpecSchema,
   PARTITIONS,
   PIPELINES_TAPIS_OWNER,
   type PartitionName,
+  type PipelineRecompute,
   type ServingIndexAbsentReason,
   dataTagForVersion,
   estimateSuMilli,
   runnersPolicyOf,
 } from "../../../shared/contract/compute.js";
 import { isPrivate } from "../../../shared/contract/derivative-public-view.js";
+import type { ReleaseManifest } from "../../../shared/contract/pipeline-release.js";
 import type { Bindings } from "../types/bindings.js";
 import {
   FLOOR_MEMORY_MAX_MB,
@@ -148,6 +154,14 @@ import { readRuntimeImage } from "./compute-runtime-image.js";
 import { computeEnabled, computeRunnersEnabled } from "./compute-switches.js";
 import { tenantFacts, tenantRoom } from "./compute-tenant.js";
 import { isNonProductionEnv } from "./environment.js";
+import {
+  type CurrentRelease,
+  dispatchImage,
+  dispatchReleaseWithPolicy,
+  effectiveRecipe,
+  runRecipe,
+  runTerminalExits,
+} from "./pipeline-release-resolve.js";
 import {
   SERVING_INDEX_DEFER_MINUTES,
   type StagedServingIndex,
@@ -224,6 +238,8 @@ export const NON_DATASET_FAILURE_WORDS: readonly string[] = [
   // GitHub or the serving index could not be read: nothing was learned of the dataset (it is a pre-claim
   // refusal and writes no stamp today; the word is listed so that a path that did would not count it).
   "zarr_source_unverifiable",
+  "image_missing",
+  "image_unverified",
 ];
 
 /** The list as SQL: fixed words of this tree, never a caller's. */
@@ -251,6 +267,14 @@ export type PipelineRefusal =
   | "pipelines_account_missing"
   | "live_attempt_exists"
   | "runtime_unavailable"
+  | "release_unavailable"
+  | "recompute_none"
+  | "release_not_candidate"
+  | "release_unknown"
+  | "release_flavor"
+  | "release_revoked"
+  | "release_tuple_shared"
+  | "recipe_not_in_release"
   | "version_not_found"
   | "version_untagged"
   | "too_many_files"
@@ -302,6 +326,8 @@ export interface DispatchInput {
    * is `invalid_spec` naming `rerun`, before anything is read.
    */
   rerun?: boolean;
+  /** One administrator-selected dataset under the owner-bound canary candidate. */
+  releaseDigest?: string;
 }
 
 export type DispatchResult =
@@ -575,7 +601,7 @@ const partitionOf = (recipe: ComputeRecipe) => recipe.partition as PartitionName
  * commit is the tag's, is a programming error here.
  */
 export function recipeJobSpec(
-  recipe: ComputeRecipe,
+  recipe: RecipeTraits,
   input: {
     datasetId: string;
     tag: string;
@@ -847,11 +873,18 @@ export const TUPLE_HELD_SQL = `SELECT 1 FROM compute_pipeline_stamps
   WHERE recipe = ?1 AND recipe_version = ?2 AND engine = ?3 AND input = ?4
     AND state = 'failed' AND refusal_code = '${TUPLE_MISMATCH_WORD}' LIMIT 1`;
 
+export const TUPLE_HELD_FOR_IMAGE_SQL = `SELECT 1 FROM compute_pipeline_stamps
+  WHERE recipe = ?1 AND recipe_version = ?2 AND engine = ?3 AND input = ?4
+    AND state = 'failed' AND refusal_code = '${TUPLE_MISMATCH_WORD}'
+    AND EXISTS (SELECT 1 FROM compute_jobs j WHERE j.id = compute_pipeline_stamps.job_id AND j.image_digest = ?5)
+  LIMIT 1`;
+
 /**
  * Hold the tuple a stamp CLAIMED (`?1` dataset, `?2` version, `?3` recipe, `?4` claimed version, `?5`
  * claimed engine, `?6` the job, `?7` the claimed input). The hold is a `failed` stamp of the claimed tuple
  * with the job that showed the mismatch, and is written once per job. It does not clear by time. It clears
- * when the registry declares another tuple (a version bump), or when its rows are deleted, which deleting the
+ * when the registry declares another tuple (a version bump), when a different release image is promoted,
+ * or when its rows are deleted, which deleting the
  * dataset they name does (the cascade is the rule); the next mismatch on any dataset holds the tuple again.
  */
 export const HOLD_TUPLE_SQL = `INSERT INTO compute_pipeline_stamps
@@ -869,11 +902,14 @@ export async function tupleHeld(
   db: D1Database,
   recipe: ComputeRecipe,
   input: RecipeInput,
+  imageDigest: string | null = null,
 ): Promise<boolean> {
-  const row = await db
-    .prepare(TUPLE_HELD_SQL)
-    .bind(recipe.name, recipe.version, recipe.engine, input)
-    .first();
+  const tuple = [recipe.name, recipe.version, recipe.engine, input] as const;
+  const statement =
+    imageDigest === null
+      ? db.prepare(TUPLE_HELD_SQL).bind(...tuple)
+      : db.prepare(TUPLE_HELD_FOR_IMAGE_SQL).bind(...tuple, imageDigest);
+  const row = await statement.first();
   return row !== null;
 }
 
@@ -1118,13 +1154,22 @@ async function finishStamp(
 export async function dispatchPipelineJob(
   env: Bindings,
   input: DispatchInput,
+  release?: CurrentRelease,
 ): Promise<DispatchResult> {
   const { datasetId } = input;
+  if (input.releaseDigest !== undefined && input.actor.kind !== "admin")
+    return fail("invalid_spec", datasetId, { field: "release" });
   const db = env.DB;
-  const recipe = findRecipe(input.recipe);
-  if (recipe === null) return fail("recipe_unknown", datasetId);
+  const traits = recipeTraits(input.recipe);
+  if (traits === null) return fail("recipe_unknown", datasetId);
+  // A name outside the registry needs a release before it can pass the unknown-recipe check.
+  const offer =
+    findRecipe(input.recipe) === null
+      ? await dispatchReleaseWithPolicy(env, input.releaseDigest, release)
+      : undefined;
+  if (offer?.release.kind === "fallback") return fail("recipe_unknown", datasetId);
   if (!computeEnabled(env)) return fail("compute_disabled", datasetId);
-  if (input.actor.kind === "cron" && !recipe.autoDispatch) {
+  if (input.actor.kind === "cron" && !traits.autoDispatch) {
     return fail("recipe_not_automatic", datasetId);
   }
   // A rerun is an administrator's, of one named dataset: the daily dispatcher never passes a finished tuple
@@ -1138,11 +1183,11 @@ export async function dispatchPipelineJob(
   // reaches the service (the cron passes none, so it is always `tapis`). It is asked before the placeholder, so
   // that where a recipe may run is answered for every recipe in the registry, a placeholder included.
   const executor = input.executor ?? "tapis";
-  if (!recipeRunsOn(recipe, executor)) {
+  if (!recipeRunsOn(traits, executor)) {
     return fail("invalid_spec", datasetId, { field: "executor" });
   }
   // A placeholder is on no path: not an administrator's run, not the queue, not the cron.
-  const placeholder = placeholderRefusal(recipe);
+  const placeholder = placeholderRefusal(traits);
   if (placeholder !== null) return fail(placeholder, datasetId);
   // The cron is the Tapis queue's: `autoDispatch` says a recipe may be run automatically on Tapis, and a runner
   // run is an administrator's (the daily dispatcher never names an executor, so this holds for any other caller).
@@ -1152,7 +1197,7 @@ export async function dispatchPipelineJob(
   // The input, named or the executor's own: one the recipe does not list, or one the executor does not run
   // (`bids` on a runner, `zarr` on Tapis), is refused here, before any switch, read or claim.
   const recipeInput = input.input ?? defaultInput(executor);
-  if (!recipeRunsInput(recipe, recipeInput, executor)) {
+  if (!recipeRunsInput(traits, recipeInput, executor)) {
     return fail("invalid_spec", datasetId, { field: "input" });
   }
   if (executor === "runner" && !computeRunnersEnabled(env)) {
@@ -1164,15 +1209,28 @@ export async function dispatchPipelineJob(
   if (executor === "tapis" && !tapisSubmitConfigured(env)) {
     return fail("tapis_unconfigured", datasetId);
   }
-  // The registry names a tuple that a finished result has shown is not what runs: nothing is claimed.
-  if (await tupleHeld(db, recipe, recipeInput)) return fail("registry_drift", datasetId);
+  const { release: current } =
+    offer ?? (await dispatchReleaseWithPolicy(env, input.releaseDigest, release));
+  if (current.kind === "refused") return fail(current.word, datasetId);
+  const recipe = effectiveRecipe(input.recipe, current);
+  if (recipe === null)
+    return fail(
+      current.kind === "fallback" ? "recipe_unknown" : "recipe_not_in_release",
+      datasetId,
+    );
+  if (!recipeRunsInput(recipe, recipeInput, executor)) {
+    return fail("invalid_spec", datasetId, { field: "input" });
+  }
+  const releaseDigest = current.kind === "release" ? current.object.image.digest : null;
+  if (await tupleHeld(db, recipe, recipeInput, releaseDigest))
+    return fail("registry_drift", datasetId);
 
   // The dataset and its version, decided from the rows (ADR 0065): nothing a caller said is read.
   const resolved = await resolveRun(db, datasetId, input.version, recipe, env, recipeInput);
   if (!resolved.ok) return fail(resolved.code, datasetId, resolved.extra);
   const { tag } = resolved;
 
-  const image = readRuntimeImage(env);
+  const image = dispatchImage(env, current);
   if (image.state !== "ok") return fail("runtime_unavailable", datasetId, { version: tag });
   const accountId = await pipelinesAccountId(db);
   if (accountId === null) return fail("pipelines_account_missing", datasetId, { version: tag });
@@ -1444,27 +1502,32 @@ interface JobEnd {
   failure_detail: string | null;
   /** Written only from a trusted `result.json` (migration 0175). */
   entry_exit_code: number | null;
+  image_digest: string | null;
 }
 
 const TOUCH_STAMP_SQL = `UPDATE compute_pipeline_stamps SET updated_at = datetime('now')
  WHERE id = ?1 AND state = 'dispatched'`;
 
-const JOB_END_SQL =
-  "SELECT id, state, failure_code, failure_detail, entry_exit_code FROM compute_jobs WHERE id = ?1";
+export const JOB_END_SQL =
+  "SELECT id, state, failure_code, failure_detail, entry_exit_code, image_digest FROM compute_jobs WHERE id = ?1";
 
 /**
- * A job's failure word, or `job_failed`; the shape is checked because the stamp's column is. A failed job whose
- * entry exited with one of the stamp's recipe's terminal exits is `nothing_to_process` (#2065); a recipe the
- * registry no longer names has no terminal exits.
+ * Classify a failed job using its image's terminal exits when available.
+ * A retryable release refusal leaves the stamp open until a later sync.
  */
-function failureWord(job: JobEnd, recipeName: string): string {
+async function failureWord(
+  env: Bindings,
+  job: JobEnd,
+  run: { recipe: string; version: string },
+): Promise<string | null> {
   if (job.state === "cancelled") return "job_cancelled";
-  const recipe = findRecipe(recipeName);
-  if (
-    job.state === "failed" &&
-    recipe !== null &&
-    isNothingToProcess(recipe, job.failure_code, job.failure_detail, job.entry_exit_code)
-  ) {
+  if (job.failure_detail === "image_missing" || job.failure_detail === "image_unverified") {
+    return job.failure_detail;
+  }
+  const terminal = await runTerminalExits(env, { ...run, imageDigest: job.image_digest });
+  if (terminal.kind === "refused" && terminal.retryable) return null;
+  const exits = terminal.kind === "exits" ? terminal.exits : [];
+  if (isNothingToProcess(exits, job.failure_code, job.failure_detail, job.entry_exit_code)) {
     return NOTHING_TO_PROCESS_WORD;
   }
   return job.failure_code !== null && /^[a-z0-9_]{1,64}$/.test(job.failure_code)
@@ -1502,7 +1565,7 @@ type RecordRead =
  */
 async function readFinishedRecord(
   env: Bindings,
-  recipe: ComputeRecipe,
+  recipe: Pick<RecipeTraits, "name">,
   jobId: string,
   input: RecipeInput,
 ): Promise<RecordRead> {
@@ -1625,20 +1688,39 @@ export async function syncPipelineStamps(
         result.failed++;
         continue;
       }
+      if (job.state !== "finished" && job.state !== "failed" && job.state !== "cancelled") continue;
+      const run = {
+        recipe: stamp.recipe,
+        version: stamp.recipe_version,
+        imageDigest: job.image_digest,
+      };
       if (job.state === "failed" || job.state === "cancelled") {
-        await finishStamp(db, stamp.id, "failed", failureWord(job, stamp.recipe));
+        const word = await failureWord(env, job, run);
+        if (word === null) {
+          console.error(
+            `[compute-pipeline] sync_later stamp=${stamp.id} dataset=${stamp.dataset_id} reason=release_unavailable`,
+          );
+          result.later++;
+          continue;
+        }
+        await finishStamp(db, stamp.id, "failed", word);
         result.failed++;
         continue;
       }
-      if (job.state !== "finished") continue;
-
-      const recipe = findRecipe(stamp.recipe);
-      if (recipe === null) {
+      const lookup = await runRecipe(env, run);
+      if (lookup.kind === "later") {
+        console.error(
+          `[compute-pipeline] sync_later stamp=${stamp.id} dataset=${stamp.dataset_id} reason=${lookup.word}`,
+        );
+        result.later++;
+        continue;
+      }
+      if (lookup.kind === "unknown") {
         await finishStamp(db, stamp.id, "failed", "recipe_unknown");
         result.failed++;
         continue;
       }
-      const read = await readFinishedRecord(env, recipe, job.id, stamp.input);
+      const read = await readFinishedRecord(env, lookup.recipe, job.id, stamp.input);
       if (read.kind === "later") {
         // Nothing is decided from what could not be read; say so, with ids and the reason only.
         console.error(
@@ -1802,21 +1884,28 @@ export interface Candidate {
   tag: string;
 }
 
+type CandidateScope = Exclude<PipelineRecompute, "none">;
+
+// Anchor the latest version on the dataset so SQLite can seek the full dataset/version/recipe index prefix.
+const NO_TERMINAL_RUN_SQL = `NOT EXISTS (
+                SELECT 1 FROM compute_pipeline_stamps r
+                  LEFT JOIN compute_jobs j ON j.id = r.job_id
+                 WHERE r.dataset_id = d.dataset_id AND r.recipe = ?2 AND r.input = ?8
+                   AND (r.state = 'succeeded' OR (r.state = 'failed' AND r.refusal_code = '${NOTHING_TO_PROCESS_WORD}'))
+                   AND (j.image_digest IS NULL OR j.image_digest NOT IN (SELECT value FROM json_each(?9)))
+                   AND r.version = ${VERSION_TAG_SQL(`(${NEWEST_VERSION_SQL("d")})`)})`;
+
 /**
  * The candidate statement, over a predicate (`eligible`): the eligible datasets whose newest version has no live
  * or succeeded stamp for the tuple, no `nothing_to_process` stamp for it (#2065), and whose failures are inside
  * the cooldown and the cap. `?1` the cursor,
  * `?2` recipe, `?3` recipe version, `?4` engine, `?5` page size, `?6` the cooldown, `?7` the cap, `?8` the
- * input (a dataset a Zarr run has stamped is still a candidate of the BIDS run, and the other way round).
- * Built twice at module load, once per predicate, and never at call time: a call picks one with
+ * input (a dataset a Zarr run has stamped is still a candidate of the BIDS run, and the other way round),
+ * and ?9 for new only, the revoked digests as a JSON array.
+ * Built at module load for each predicate and scope: a call picks one with
  * {@link pipelineCandidatesSql}.
  */
-const candidatesSql = (eligible: string): string => `SELECT ${PIPELINE_ROW_COLUMNS},
-                  (${NEWEST_VERSION_SQL("d")}) AS newest_version,
-                  (${NEWEST_VERSION_SQL("d", "total_files")}) AS newest_total_files
-             FROM datasets d
-            WHERE d.dataset_id > ?1
-              AND ${eligible}
+const candidateTermsSql = (eligible: string): string => `${eligible}
               AND NOT EXISTS (
                 SELECT 1 FROM compute_pipeline_stamps s
                  WHERE s.dataset_id = d.dataset_id AND s.recipe = ?2 AND s.recipe_version = ?3
@@ -1840,18 +1929,109 @@ const candidatesSql = (eligible: string): string => `SELECT ${PIPELINE_ROW_COLUM
                  WHERE c.dataset_id = d.dataset_id AND c.recipe = ?2 AND c.recipe_version = ?3
                    AND c.engine = ?4 AND c.input = ?8 AND c.state = 'failed'
                    AND ${COUNTS_AS_FAILURE_SQL("c")}
-                   AND c.version = ${VERSION_TAG_SQL(`(${NEWEST_VERSION_SQL("c")})`)}) < ?7
+                   AND c.version = ${VERSION_TAG_SQL(`(${NEWEST_VERSION_SQL("c")})`)}) < ?7`;
+
+const candidatesSql = (
+  eligible: string,
+  scope: CandidateScope,
+): string => `SELECT ${PIPELINE_ROW_COLUMNS},
+                  (${NEWEST_VERSION_SQL("d")}) AS newest_version,
+                  (${NEWEST_VERSION_SQL("d", "total_files")}) AS newest_total_files
+             FROM datasets d
+            WHERE d.dataset_id > ?1
+              AND ${candidateTermsSql(eligible)}${scope === "new" ? `\n              AND ${NO_TERMINAL_RUN_SQL}` : ""}
             ORDER BY d.dataset_id LIMIT ?5`;
 
 /** The candidate statement of production: the production predicate, byte for byte what it was before portable compute's S1. */
-export const PIPELINE_CANDIDATES_SQL = candidatesSql(PIPELINE_ELIGIBLE_SQL);
+export const PIPELINE_CANDIDATES_SQL = candidatesSql(PIPELINE_ELIGIBLE_SQL, "all");
 
 /** The candidate statement of a recognized non-production environment: the widened predicate (the compute fixture). */
-export const PIPELINE_CANDIDATES_SQL_NONPROD = candidatesSql(PIPELINE_ELIGIBLE_SQL_NONPROD);
+export const PIPELINE_CANDIDATES_SQL_NONPROD = candidatesSql(PIPELINE_ELIGIBLE_SQL_NONPROD, "all");
+
+const candidateStatements = {
+  production: { all: PIPELINE_CANDIDATES_SQL, new: candidatesSql(PIPELINE_ELIGIBLE_SQL, "new") },
+  nonprod: {
+    all: PIPELINE_CANDIDATES_SQL_NONPROD,
+    new: candidatesSql(PIPELINE_ELIGIBLE_SQL_NONPROD, "new"),
+  },
+};
 
 /** The candidate statement an environment runs: the widened one only when `ENVIRONMENT` is recognized as not production. */
-export function pipelineCandidatesSql(env: Pick<Bindings, "ENVIRONMENT">): string {
-  return isNonProductionEnv(env) ? PIPELINE_CANDIDATES_SQL_NONPROD : PIPELINE_CANDIDATES_SQL;
+export function pipelineCandidatesSql(
+  env: Pick<Bindings, "ENVIRONMENT">,
+  scope: CandidateScope = "all",
+): string {
+  return candidateStatements[isNonProductionEnv(env) ? "nonprod" : "production"][scope];
+}
+
+// Mirror dataTagForVersion: after normalization, either "latest" or three nonempty ASCII digit groups.
+const COUNTABLE_VERSION_SQL = `EXISTS (
+  SELECT 1 FROM (
+    SELECT ${VERSION_TAG_SQL("dv.version")} AS tag, dv.total_files
+      FROM dataset_versions dv WHERE dv.dataset_id = d.dataset_id
+     ORDER BY dv.created_at DESC, dv.id DESC LIMIT 1
+  ) newest
+  WHERE (newest.total_files IS NULL OR newest.total_files <= ${PIPELINE_MANIFEST_MAX_ENTRIES})
+    AND length(tag) <= ${COMPUTE_DATA_TAG_MAX} AND instr(tag, char(0)) = 0
+    AND (tag = 'latest' OR (
+      tag GLOB 'v[0-9]*.[0-9]*.[0-9]*'
+      AND substr(tag, 2) NOT GLOB '*[^0-9.]*'
+      AND length(tag) - length(replace(tag, '.', '')) = 2
+    ))
+)`;
+
+const recomputeCountSql = (eligible: string) => `SELECT COUNT(*) AS all_count,
+       COALESCE(SUM(CASE WHEN ${NO_TERMINAL_RUN_SQL} THEN 1 ELSE 0 END), 0) AS new_count
+  FROM datasets d WHERE ${candidateTermsSql(eligible)} AND ${COUNTABLE_VERSION_SQL}`;
+
+const countStatements = {
+  production: recomputeCountSql(PIPELINE_ELIGIBLE_SQL),
+  nonprod: recomputeCountSql(PIPELINE_ELIGIBLE_SQL_NONPROD),
+};
+
+export function pipelineRecomputeCountSql(env: Pick<Bindings, "ENVIRONMENT">): string {
+  return countStatements[isNonProductionEnv(env) ? "nonprod" : "production"];
+}
+
+const retryCooldown = `-${RETRY_COOLDOWN_DAYS} days`;
+
+/** Catalog counts for runnable compiled recipes offered on the Tapis queue's input. */
+export async function recomputeCounts(
+  env: Pick<Bindings, "DB" | "ENVIRONMENT">,
+  manifest: ReleaseManifest,
+  revoked: readonly string[],
+): Promise<Array<{ recipe: string; input: RecipeInput; new: number; all: number }>> {
+  const counts = [];
+  const input = defaultInput("tapis");
+  const revokedJson = JSON.stringify(revoked);
+  for (const traits of RECIPE_TRAITS) {
+    if (
+      !Object.hasOwn(manifest.recipes, traits.name) ||
+      !recipeRunsOn(traits, "tapis") ||
+      placeholderRefusal(traits) !== null ||
+      !recipeRunsInput(traits, input, "tapis")
+    )
+      continue;
+    const entry = manifest.recipes[traits.name];
+    if (!entry?.inputs.includes(input)) continue;
+    const row = await env.DB.prepare(pipelineRecomputeCountSql(env))
+      // Reuse the queue's parameter slots. The count has neither the cursor (?1) nor the limit (?5).
+      .bind(
+        null,
+        traits.name,
+        entry.version,
+        entry.engine,
+        null,
+        retryCooldown,
+        MAX_FAILED_ATTEMPTS,
+        input,
+        revokedJson,
+      )
+      .first<{ all_count: number; new_count: number }>();
+    if (!row) throw new Error("The pipeline recompute count returned no row.");
+    counts.push({ recipe: traits.name, input, new: row.new_count, all: row.all_count });
+  }
+  return counts;
 }
 
 /**
@@ -1883,13 +2063,16 @@ export async function pipelineCandidates(
   limit: number,
   after = "",
   input: RecipeInput = defaultInput("tapis"),
+  scope: CandidateScope = "all",
+  revoked: readonly string[] = [],
 ): Promise<Candidate[]> {
   if (input === "zarr" && recipeWritesSignals(recipe)) {
     throw new RangeError("a signal recipe is not queued over the Zarr input");
   }
   const out: Candidate[] = [];
   let cursor = after;
-  const statement = pipelineCandidatesSql(env);
+  const statement = pipelineCandidatesSql(env, scope);
+  const scopeBinds = scope === "new" ? [JSON.stringify(revoked)] : [];
   // A page may hold rows skipped for want of a tag; read on until the limit or the end.
   for (let page = 0; page < 20 && out.length < limit; page++) {
     const rows = (
@@ -1900,9 +2083,10 @@ export async function pipelineCandidates(
           recipe.version,
           recipe.engine,
           Math.max(limit, 25),
-          `-${RETRY_COOLDOWN_DAYS} days`,
+          retryCooldown,
           MAX_FAILED_ATTEMPTS,
           input,
+          ...scopeBinds,
         )
         .all<PipelineRow & { newest_version: string | null; newest_total_files: number | null }>()
     ).results;
@@ -1941,6 +2125,7 @@ export interface DryRunInput {
   executor?: RecipeExecutor;
   /** What the run would read; the executor's default when absent (`defaultInput`). */
   input?: RecipeInput;
+  releaseDigest?: string;
 }
 
 export interface DryRunConfig {
@@ -1948,6 +2133,7 @@ export interface DryRunConfig {
   compute_enabled: boolean;
   /** `COMPUTE_RUNTIME_IMAGE` is a digest-pinned reference. */
   runtime_image: boolean;
+  release: "none" | "ok" | "unavailable";
   /** The service account exists, is approved and is a service. */
   pipelines_account: boolean;
   /** `computeRunnersEnabled`: a runner run needs it. Present only in the dry run of a runner run. */
@@ -1980,6 +2166,8 @@ export type DryRunResult =
       /** The same for every dataset listed. */
       estimate_milli_total: number;
       config: DryRunConfig;
+      /** For a run over the eligible queue, the scope this release applies. */
+      recompute?: PipelineRecompute;
       /**
        * The datasets a run would dispatch (a named dataset that would be refused is not here). A runner run's one
        * dataset carries the memory its job would be granted (`memory_mb`, MiB) and whether it was sized from the
@@ -2023,12 +2211,13 @@ const liveStamp = (
   tag: string,
   recipe: ComputeRecipe,
   input: RecipeInput,
+  rerun = false,
 ) =>
   db
     .prepare(
       `SELECT 1 FROM compute_pipeline_stamps
         WHERE dataset_id = ?1 AND version = ?2 AND recipe = ?3 AND recipe_version = ?4
-          AND engine = ?5 AND input = ?6 AND state IN ('dispatched', 'succeeded')`,
+          AND engine = ?5 AND input = ?6 AND state IN ('dispatched'${rerun ? "" : ", 'succeeded'"})`,
     )
     .bind(datasetId, tag, recipe.name, recipe.version, recipe.engine, input)
     .first();
@@ -2078,7 +2267,16 @@ async function runnerDryRun(
       ...(memoryMb === undefined ? {} : { memory_mb: memoryMb }),
     },
   });
-  if (await liveStamp(db, datasetId, resolved.tag, recipe, base.input)) {
+  if (
+    await liveStamp(
+      db,
+      datasetId,
+      resolved.tag,
+      recipe,
+      base.input,
+      input.releaseDigest !== undefined,
+    )
+  ) {
     return blocked("live_attempt_exists");
   }
   if (room.live_left <= 0) return blocked("over_concurrency");
@@ -2115,29 +2313,39 @@ const DRY_RUN_SCAN_ROWS = 5000;
  * candidates and, for the datasets that are not candidates, how many fail each term.
  */
 export async function pipelineDryRun(env: Bindings, input: DryRunInput): Promise<DryRunResult> {
-  const recipe = findRecipe(input.recipe);
-  if (recipe === null) return { ok: false, code: "recipe_unknown" };
+  if (input.releaseDigest !== undefined && input.datasetId === undefined)
+    return { ok: false, code: "invalid_spec", field: "release" };
+  const traits = recipeTraits(input.recipe);
+  if (traits === null) return { ok: false, code: "recipe_unknown" };
   const executor = input.executor ?? "tapis";
   // The route refuses these in its own words; a direct caller meets the boundary here. The executor is asked
   // before the placeholder, as `dispatchPipelineJob` asks it.
-  if (!recipeRunsOn(recipe, executor)) {
+  if (!recipeRunsOn(traits, executor)) {
     return { ok: false, code: "invalid_spec", field: "executor" };
   }
-  const placeholder = placeholderRefusal(recipe);
+  const placeholder = placeholderRefusal(traits);
   if (placeholder !== null) return { ok: false, code: placeholder };
   const recipeInput = input.input ?? defaultInput(executor);
-  if (!recipeRunsInput(recipe, recipeInput, executor)) {
+  if (!recipeRunsInput(traits, recipeInput, executor)) {
     return { ok: false, code: "invalid_spec", field: "input" };
   }
   if (executor === "runner" && input.datasetId === undefined) {
     return { ok: false, code: "invalid_spec" };
   }
   const db = env.DB;
+  const { policy, release: current } = await dispatchReleaseWithPolicy(env, input.releaseDigest);
+  const recipe = current.kind === "refused" ? null : effectiveRecipe(input.recipe, current);
+  if (current.kind === "fallback" && recipe === null) return { ok: false, code: "recipe_unknown" };
   // A runner job is never priced (`estimateSuMilli` is not called for it).
-  const perJob = executor === "runner" ? 0 : recipeEstimateMilli(recipe);
+  const perJob = executor === "runner" || recipe === null ? 0 : recipeEstimateMilli(recipe);
   const config: DryRunConfig = {
     compute_enabled: computeEnabled(env),
-    runtime_image: readRuntimeImage(env).state === "ok",
+    runtime_image:
+      input.releaseDigest === undefined
+        ? readRuntimeImage(env).state === "ok"
+        : current.kind === "release",
+    release:
+      current.kind === "fallback" ? "none" : current.kind === "release" ? "ok" : "unavailable",
     pipelines_account: (await pipelinesAccountId(db)) !== null,
     // Only a runner run asks for the switch: a Tapis run's answer is what it was before ADR 0121.
     ...(executor === "runner"
@@ -2146,13 +2354,55 @@ export async function pipelineDryRun(env: Bindings, input: DryRunInput): Promise
   };
   const base = {
     ok: true as const,
-    recipe: recipe.name,
+    recipe: traits.name,
     executor,
     input: recipeInput,
     estimate_milli_per_job: perJob,
     config,
+    ...(input.datasetId === undefined && (current.kind === "fallback" || "recompute" in current)
+      ? { recompute: current.kind === "fallback" ? ("all" as const) : current.recompute }
+      : {}),
   };
-  if (await tupleHeld(db, recipe, recipeInput)) {
+  if (base.recompute === "none") {
+    return {
+      ...base,
+      estimate_milli_total: 0,
+      would_dispatch: [],
+      blocked: { code: "recompute_none", blocked_by: [] },
+    };
+  }
+  if (recipe === null) {
+    return {
+      ...base,
+      estimate_milli_total: 0,
+      would_dispatch: [],
+      blocked: {
+        code: current.kind === "refused" ? current.word : "recipe_not_in_release",
+        blocked_by: [],
+      },
+    };
+  }
+  if (input.releaseDigest !== undefined) {
+    const code = !config.compute_enabled
+      ? "compute_disabled"
+      : config.runners_enabled === false
+        ? "runners_disabled"
+        : !config.pipelines_account
+          ? "pipelines_account_missing"
+          : null;
+    if (code)
+      return {
+        ...base,
+        estimate_milli_total: 0,
+        would_dispatch: [],
+        blocked: { code, blocked_by: [] },
+      };
+  }
+  if (!recipeRunsInput(recipe, recipeInput, executor)) {
+    return { ok: false, code: "invalid_spec", field: "input" };
+  }
+  const releaseDigest = current.kind === "release" ? current.object.image.digest : null;
+  if (await tupleHeld(db, recipe, recipeInput, releaseDigest)) {
     return {
       ...base,
       estimate_milli_total: 0,
@@ -2162,7 +2412,6 @@ export async function pipelineDryRun(env: Bindings, input: DryRunInput): Promise
   }
 
   // The caps, read as a live run reads them.
-  const policy = (await getPolicy(db)).policy;
   if (executor === "runner") {
     return runnerDryRun(
       env,
@@ -2239,7 +2488,17 @@ export async function pipelineDryRun(env: Bindings, input: DryRunInput): Promise
 
   const room = clampRun(input.limit ?? 20, caps);
   const candidates =
-    room.attempts > 0 ? await pipelineCandidates(env, recipe, room.attempts, "", recipeInput) : [];
+    room.attempts > 0
+      ? await pipelineCandidates(
+          env,
+          recipe,
+          room.attempts,
+          "",
+          recipeInput,
+          base.recompute,
+          policy.pipelines.revoked,
+        )
+      : [];
   // Everything else: what the datasets that are not eligible fail, counted per term.
   const rows = (
     await db
@@ -2271,7 +2530,7 @@ export async function pipelineDryRun(env: Bindings, input: DryRunInput): Promise
 // --- The room a run has --------------------------------------------------------------------------------------
 
 /** The pool a recipe's jobs are held in, from the partition its job asks for. */
-export const poolOfRecipe = (recipe: ComputeRecipe): ComputePool =>
+export const poolOfRecipe = (recipe: Pick<RecipeTraits, "partition">): ComputePool =>
   PARTITIONS[recipe.partition as PartitionName].pool;
 
 /**
@@ -2411,6 +2670,10 @@ export const stopWordOf = (by: ComputePipelineLimitedBy): PipelineRefusal | null
 const STOPS_A_RUN: ReadonlySet<PipelineRefusal> = new Set<PipelineRefusal>([
   "compute_disabled",
   "runtime_unavailable",
+  "release_unavailable",
+  "recompute_none",
+  "release_revoked",
+  "recipe_not_in_release",
   "pipelines_account_missing",
   // The same for every dataset: no Tapis job can be submitted from this Worker.
   "tapis_unconfigured",
@@ -2500,34 +2763,58 @@ export async function dispatchEligible(
      * day's count is not scanned a second time. Without it the run reads its own.
      */
     room?: PipelineRoom;
+    releaseDigest?: string;
   },
+  release?: CurrentRelease,
 ): Promise<EligibleRun> {
   const run: EligibleRun = { results: [], dispatched: 0, stoppedBy: null, room: null };
-  const recipe = findRecipe(input.recipe);
-  // An unknown recipe or a placeholder is refused here, once, before any sync or read: the loop below never
+  const traits = recipeTraits(input.recipe);
+  // An unknown recipe or a placeholder is refused here, once, before any sync or dataset read: the loop below never
   // meets either, so neither is among the words that stop it (`STOPS_A_RUN`).
-  if (recipe === null) {
-    run.results.push(fail("recipe_unknown", ""));
-    run.stoppedBy = "recipe_unknown";
+  const stop = (word: PipelineRefusal): EligibleRun => {
+    run.results.push(fail(word, ""));
+    run.stoppedBy = word;
     return run;
+  };
+  if (input.releaseDigest !== undefined) {
+    run.results.push(fail("invalid_spec", "", { field: "release" }));
+    return { ...run, stoppedBy: "invalid_spec" };
   }
-  const placeholder = placeholderRefusal(recipe);
-  if (placeholder !== null) {
-    run.results.push(fail(placeholder, ""));
-    run.stoppedBy = placeholder;
-    return run;
+  if (traits === null) return stop("recipe_unknown");
+  const offer =
+    findRecipe(input.recipe) === null
+      ? await dispatchReleaseWithPolicy(env, undefined, release)
+      : undefined;
+  if (offer?.release.kind === "fallback") return stop("recipe_unknown");
+  const placeholder = placeholderRefusal(traits);
+  if (placeholder !== null) return stop(placeholder);
+  const unavailable = !computeEnabled(env)
+    ? "compute_disabled"
+    : !tapisSubmitConfigured(env)
+      ? "tapis_unconfigured"
+      : null;
+  if (unavailable !== null) {
+    // The stored pause is effective even without an executor. No image read is needed to refuse.
+    const policy = offer?.policy ?? (await getPolicy(env.DB)).policy;
+    return stop(policy.pipelines.release?.recompute === "none" ? "recompute_none" : unavailable);
   }
-  if (input.sync !== false) await syncPipelineStamps(env);
+  const { release: current, policy } =
+    offer ?? (await dispatchReleaseWithPolicy(env, undefined, release));
+  if (current.kind === "refused") return stop(current.word);
+  const recompute: PipelineRecompute = current.kind === "release" ? current.recompute : "all";
+  if (recompute === "none") return stop("recompute_none");
+  const recipe = effectiveRecipe(input.recipe, current);
+  if (recipe === null)
+    return stop(current.kind === "fallback" ? "recipe_unknown" : "recipe_not_in_release");
   // The queue is the Tapis executor's (a runner run names one dataset), so it reads the input Tapis runs.
   const recipeInput = defaultInput("tapis");
-  if (await tupleHeld(env.DB, recipe, recipeInput)) {
-    run.results.push(fail("registry_drift", ""));
-    run.stoppedBy = "registry_drift";
-    return run;
+  if (current.kind === "release" && !recipeRunsInput(recipe, recipeInput, "tapis")) {
+    return stop("invalid_spec");
   }
-  const caps =
-    input.room ??
-    (await pipelineRoom(env.DB, (await getPolicy(env.DB)).policy, poolOfRecipe(recipe)));
+  if (input.sync !== false) await syncPipelineStamps(env);
+  const releaseDigest = current.kind === "release" ? current.object.image.digest : null;
+  if (await tupleHeld(env.DB, recipe, recipeInput, releaseDigest)) return stop("registry_drift");
+  const caps = input.room ?? (await pipelineRoom(env.DB, policy, poolOfRecipe(recipe)));
   const room = clampRun(input.limit, caps);
   run.room = room;
   if (room.attempts <= 0) {
@@ -2543,16 +2830,22 @@ export async function dispatchEligible(
       room.attempts + PIPELINE_RUN_EXTRA_TRIES,
       input.after,
       recipeInput,
+      recompute,
+      policy.pipelines.revoked,
     )) {
       if (run.dispatched >= room.attempts) break;
-      const result = await dispatchPipelineJob(env, {
-        recipe: recipe.name,
-        datasetId: candidate.dataset_id,
-        version: candidate.tag,
-        actor: input.actor,
-        executor: "tapis",
-        input: recipeInput,
-      });
+      const result = await dispatchPipelineJob(
+        env,
+        {
+          recipe: recipe.name,
+          datasetId: candidate.dataset_id,
+          version: candidate.tag,
+          actor: input.actor,
+          executor: "tapis",
+          input: recipeInput,
+        },
+        current,
+      );
       run.results.push(result);
       if (result.ok) {
         run.dispatched++;
