@@ -46,6 +46,7 @@ import {
   type ComputePipelineStampView,
   type ComputeRunQualityResponse,
   PIPELINE_RELEASE_REFUSAL_SENTENCES,
+  type PipelineRunReleaseRefusal,
 } from "../../shared/contract/compute-admin.js";
 import { PROGRESS_MAX_FAILURES } from "../../shared/contract/compute-progress.js";
 import { RUNNER_ID_RE } from "../../shared/contract/compute-runner.js";
@@ -75,15 +76,12 @@ const RECIPE_RE = /^[a-z][a-z0-9-]{0,63}$/;
 /** A fixed word, made plain before it reaches a terminal. */
 const word = (value: string): string => plain(value);
 
-const releaseRefusalSentence = (code: string): string | undefined =>
-  code === "release_unavailable" ||
-  code === "recipe_not_in_release" ||
-  code === "release_revoked" ||
-  code === "recompute_none"
-    ? PIPELINE_RELEASE_REFUSAL_SENTENCES[code]
-    : undefined;
+const isRunReleaseRefusal = (code: string): code is PipelineRunReleaseRefusal =>
+  Object.hasOwn(PIPELINE_RELEASE_REFUSAL_SENTENCES, code);
 
-const refusalText = (code: string): string => releaseRefusalSentence(code) ?? word(code);
+/** A run's refusal word as printed: every run release word as its shared sentence, any other word plainly. */
+export const refusalText = (code: string): string =>
+  isRunReleaseRefusal(code) ? PIPELINE_RELEASE_REFUSAL_SENTENCES[code] : word(code);
 
 function memoryNeed(memoryMb: number | undefined): string {
   return memoryMb === undefined ? "" : `, needs ${memoryMb.toLocaleString("en-US")} MiB`;
@@ -409,7 +407,9 @@ pipelineCommand
               : "";
           const reason = refusal.reason ? `, reason ${word(refusal.reason)}` : "";
           const memory = json ? "" : memoryNeed(refusal.memoryMb);
-          const sentence = releaseRefusalSentence(refusal.code) ?? err.message;
+          const sentence = isRunReleaseRefusal(refusal.code)
+            ? PIPELINE_RELEASE_REFUSAL_SENTENCES[refusal.code]
+            : err.message;
           failMessage(`${sentence} (${word(refusal.code)}${terms}${reason}${memory})`, {
             json,
             answered: true,
