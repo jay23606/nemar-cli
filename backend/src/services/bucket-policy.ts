@@ -34,14 +34,17 @@
  *    entry `arn:aws:s3:::<bucket>/nm00054?/*` replaces them (an S3 ARN `?`
  *    matches exactly one character);
  *  - when all ten decades of a hundred are private, one entry
- *    `.../nm0005??/*` replaces them.
+ *    `.../nm0005??/*` replaces them;
+ *  - when all 100 hundreds of a 10,000-id block are private, one entry
+ *    `.../nm00????/*` replaces them.
  *
  * A wildcard is only ever written over ids that are themselves all private,
- * and never with `*` inside the id. Reading expands both forms back into the
+ * and never with `*` inside the id. Reading expands all three forms back into the
  * id set, so every reader (`listPrivateDatasets`, `isDatasetPrivate`,
  * `derivePublicPrefixes`) sees a covered id as private. Every write goes
  * through `buildPublicAccessStatement`, so the first write after deploy
- * compacts the whole list. ADR 0145 records the numbers and the capacity.
+ * compacts the whole list. See “The public-by-default bucket policy compacts
+ * its private carve-outs” for the numbers and the capacity.
  *
  * Derivative carve-outs (ADR 0145, amendment of 2026-12-10): a public
  * dataset whose `license_tier` is `noderiv` or `unknown` keeps its derivative
@@ -179,6 +182,8 @@ const COMPACTABLE_ID = /^[a-z]{2}\d{6}$/;
 const DECADE_WILDCARD = /^([a-z]{2}\d{5})\?$/;
 /** `nm0005??`: the hundred ids `nm000500`..`nm000599`. */
 const HUNDRED_WILDCARD = /^([a-z]{2}\d{4})\?\?$/;
+/** `nm00????`: the 10,000 ids `nm000000`..`nm009999`. */
+const TEN_THOUSAND_WILDCARD = /^([a-z]{2}\d{2})\?\?\?\?$/;
 
 const DIGITS = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
 
@@ -233,6 +238,13 @@ function readCarveOut(policy: BucketPolicy | null, bucket: string): CarveOut {
       for (const d1 of DIGITS) for (const d2 of DIGITS) ids.add(`${hundred[1]}${d1}${d2}`);
       continue;
     }
+    const tenThousand = TEN_THOUSAND_WILDCARD.exec(id);
+    if (tenThousand) {
+      for (let offset = 0; offset < 10_000; offset++) {
+        ids.add(`${tenThousand[1]}${String(offset).padStart(4, "0")}`);
+      }
+      continue;
+    }
     if (id.includes("?") || id.includes("*")) {
       opaque.push(arn);
       continue;
@@ -245,7 +257,8 @@ function readCarveOut(policy: BucketPolicy | null, bucket: string): CarveOut {
 /**
  * Compact a set of private ids into carve-out prefixes: a full decade becomes
  * `<id minus last digit>?`, ten full decades of a hundred become
- * `<id minus last two digits>??`, every other id stays explicit. Output is
+ * `<id minus last two digits>??`, and 100 full hundreds become
+ * `<id minus last four digits>????`. Every other id stays explicit. Output is
  * sorted. A wildcard is emitted only when every id it matches is in `ids`.
  */
 export function compactPrivateIds(ids: Iterable<string>): string[] {
@@ -265,6 +278,12 @@ export function compactPrivateIds(ids: Iterable<string>): string[] {
     byHundred.set(key, (byHundred.get(key) ?? 0) + 1);
   }
   const fullHundreds = new Set([...byHundred].filter(([, n]) => n === 10).map(([k]) => k));
+  const byTenThousand = new Map<string, number>();
+  for (const hundred of fullHundreds) {
+    const key = hundred.slice(0, -2);
+    byTenThousand.set(key, (byTenThousand.get(key) ?? 0) + 1);
+  }
+  const fullTenThousands = new Set([...byTenThousand].filter(([, n]) => n === 100).map(([k]) => k));
 
   const out = new Set<string>();
   for (const id of unique) {
@@ -274,7 +293,9 @@ export function compactPrivateIds(ids: Iterable<string>): string[] {
     }
     const decade = id.slice(0, -1);
     const hundred = id.slice(0, -2);
-    if (fullHundreds.has(hundred)) out.add(`${hundred}??`);
+    const tenThousand = id.slice(0, -4);
+    if (fullTenThousands.has(tenThousand)) out.add(`${tenThousand}????`);
+    else if (fullHundreds.has(hundred)) out.add(`${hundred}??`);
     else if (fullDecades.has(decade)) out.add(`${decade}?`);
     else out.add(id);
   }
@@ -351,7 +372,7 @@ export function buildPublicAccessPolicy(
 
 /**
  * Read the set of private dataset ids out of an existing policy's public-read
- * statement, sorted, with wildcard entries (`nm00054?`, `nm0005??`) expanded
+ * statement, sorted, with wildcard entries (`nm00054?`, `nm0005??`, `nm00????`) expanded
  * into the ids they cover. Returns an empty array if the statement is absent.
  *
  * Reads only the `NotResource` list of the `PUBLIC_ACCESS_SID` statement and
@@ -645,6 +666,107 @@ export function hasHeadroomForNewDataset(
 }
 
 /**
+ * Planned outcome of a single dataset visibility transition (`makePrivate`:
+ * true to carve out as private, false to make public). Shared by the read-only
+ * publication preflight (#3187) and `transitionDatasetVisibility` in s3.ts so
+ * the candidate policy, no-op fast path, byte count, and wildcard-expansion
+ * diagnosis can never drift.
+ */
+export interface VisibilityTransitionPlan {
+  /** Candidate policy document that would be written. */
+  next: BucketPolicy;
+  /** True when the live policy already matches the target dataset + derivative state, so no PUT is needed. */
+  noWriteNeeded: boolean;
+  /** Projected UTF-8 byte size of `next` (or `currentBytes` when `noWriteNeeded` is true). */
+  bytes: number;
+  /** Current UTF-8 byte size of the live policy (0 when null). */
+  currentBytes: number;
+  /** True when `next` fell back to `closedDerivativesArn` to stay under the cap (ADR 0145). */
+  derivativesClosed: boolean;
+  /** True when making `datasetId` public expands a wildcard carve-out (`?`, `??`, `????`). */
+  expandedWildcard: boolean;
+}
+
+/**
+ * Compute the exact candidate policy and size for a dataset visibility
+ * transition without performing any I/O.
+ */
+export function planVisibilityTransition(
+  policy: BucketPolicy | null,
+  bucket: string,
+  datasetId: string,
+  makePrivate: boolean,
+  derivativeIds?: Iterable<string>,
+): VisibilityTransitionPlan {
+  const currentBytes = policy ? policyByteSize(policy) : 0;
+  const currentlyPrivate = isDatasetPrivate(policy, bucket, datasetId);
+  const next = makePrivate
+    ? addPrivateDataset(policy, bucket, datasetId, derivativeIds)
+    : removePrivateDataset(policy, bucket, datasetId, derivativeIds);
+  const noWriteNeeded =
+    currentlyPrivate === makePrivate &&
+    derivativeStateKey(policy, bucket) === derivativeStateKey(next, bucket);
+  const bytes = noWriteNeeded ? currentBytes : policyByteSize(next);
+  const stmt = policy?.Statement.find((s) => s.Sid === PUBLIC_ACCESS_SID);
+  const hasExplicitArn = stmt
+    ? toArray(stmt.NotResource).includes(prefixArn(bucket, datasetId))
+    : false;
+  return {
+    next,
+    noWriteNeeded,
+    bytes,
+    currentBytes,
+    derivativesClosed: areDerivativesClosed(next, bucket),
+    expandedWildcard: !makePrivate && currentlyPrivate && !hasExplicitArn,
+  };
+}
+
+/**
+ * Result of a read-only bucket-policy size preflight for making a dataset
+ * public (#3187).
+ */
+export interface PublicPolicyPreflight {
+  /** True when the candidate policy fits within `MAX_BUCKET_POLICY_BYTES` (or no write is needed). */
+  ok: boolean;
+  /** Projected UTF-8 byte size of the policy that `markDatasetPublic` would write (or current size if no write is needed). */
+  bytes: number;
+  /** Current UTF-8 byte size of the live policy (0 when null). */
+  currentBytes: number;
+  /** Hard AWS bucket-policy cap (`MAX_BUCKET_POLICY_BYTES`). */
+  capBytes: number;
+  /** True when the dataset and derivative state already match the candidate policy, so no PUT is needed. */
+  noWriteNeeded: boolean;
+  /** True when the candidate policy fell back to `closedDerivativesArn` to stay under the cap (ADR 0145). */
+  derivativesClosed: boolean;
+  /** True when making `datasetId` public expands a wildcard carve-out (`?`, `??`, `????`). */
+  expandedWildcard: boolean;
+}
+
+/**
+ * Read-only size preflight for making `datasetId` public.
+ *
+ * Uses the same `planVisibilityTransition` as `transitionDatasetVisibility`,
+ * including the `closedDerivativesArn` fallback, to price the prospective write.
+ */
+export function preflightPublicPolicySize(
+  policy: BucketPolicy | null,
+  bucket: string,
+  datasetId: string,
+  derivativeIds?: Iterable<string>,
+): PublicPolicyPreflight {
+  const plan = planVisibilityTransition(policy, bucket, datasetId, false, derivativeIds);
+  return {
+    ok: plan.noWriteNeeded || plan.bytes <= MAX_BUCKET_POLICY_BYTES,
+    bytes: plan.bytes,
+    currentBytes: plan.currentBytes,
+    capBytes: MAX_BUCKET_POLICY_BYTES,
+    noWriteNeeded: plan.noWriteNeeded,
+    derivativesClosed: plan.derivativesClosed,
+    expandedWildcard: plan.expandedWildcard,
+  };
+}
+
+/**
  * What every policy writer of s3.ts is given: the Worker's environment (its
  * D1, from which the derivative carve-outs are rebuilt at every write) and the
  * sink a write tells when it put the closed derivative entry. The sink is a
@@ -658,11 +780,12 @@ export interface PolicyWriteContext {
 }
 
 /**
- * What a refused write was doing: a dataset visibility transition (a create,
- * a publication, a revert), or a rewrite of the derivative carve-outs alone (a
- * license-tier change, the administrator's rewrite). The alert says which.
+ * What a refused write was doing: a dataset creation/revert (`dataset`), a
+ * publication approval (`publication`), or a rewrite of the derivative
+ * carve-outs alone (`derivatives`: a license-tier change, the administrator's
+ * rewrite). The alert says which.
  */
-export type PolicyWriteSource = "dataset" | "derivatives";
+export type PolicyWriteSource = "dataset" | "publication" | "derivatives";
 
 /**
  * A policy write refused because the policy it would write is over AWS's cap
