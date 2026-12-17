@@ -2,7 +2,12 @@ import { stripVTControlCharacters } from "node:util";
 import { Command } from "commander";
 import { ComputeCanaryVerdictSchema } from "../../shared/contract/compute-admin.js";
 import { sifFileNameForDigest } from "../../shared/contract/compute-launch.js";
-import { PipelineCanarySettingsSchema } from "../../shared/contract/compute.js";
+import {
+  DEFAULT_PIPELINE_RECOMPUTE,
+  INVALID_PIPELINE_RECOMPUTE,
+  PipelineCanarySettingsSchema,
+  PipelineRecomputeSchema,
+} from "../../shared/contract/compute.js";
 import {
   FIRST_PARTY_SIF_REPOSITORY,
   MANIFEST_V0,
@@ -366,31 +371,58 @@ verb(
     "Accept owner changes (including a new recipe) and an unpassed or unconfigured canary",
   )
   .option("--note <text>", "Policy version note")
-  .action((cuda: string, options: Options & { cpu?: string; accept?: boolean }) =>
-    releaseAction(
-      options,
-      () =>
-        promoteComputeRelease({
-          cuda,
-          cpu: options.cpu,
-          accept: options.accept,
-          note: options.note,
-          apply: options.apply,
-        }),
-      (result) => {
-        printChange(result);
-        printDiff(result.diff);
-        if (result.canary) printVerdict(result.canary);
-        if (result.dry_run) {
-          const added = new Set(
-            result.diff.classification
-              ?.filter(({ change }) => change === "recipe_added")
-              .map(({ recipe }) => recipe),
-          );
-          for (const object of result.objects) printObject(object, true, added);
-        }
-      },
-    ),
+  .option(
+    "--recompute <scope>",
+    "Which datasets this promotion makes eligible for the queue: none, new (default: datasets whose newest version never succeeded or reported nothing_to_process, ignoring runs under revoked images), or all (the usual rules for the promoted tuple). Requeueing those runs requires a change to the promoted recipe tuple (recipe version or engine). No scope requeues them after a same-tuple rebuild of a revoked image because the shared tuple filter still excludes them. Bump the recipe version or run the dataset by name. The dry run shows counts. --apply records the scope in the policy.",
+    DEFAULT_PIPELINE_RECOMPUTE,
+  )
+  .action(
+    (cuda: string, options: Options & { cpu?: string; accept?: boolean; recompute: string }) => {
+      const scope = PipelineRecomputeSchema.safeParse(options.recompute);
+      if (!scope.success) {
+        return failMessage(INVALID_PIPELINE_RECOMPUTE, { answered: true, json: options.json });
+      }
+      return releaseAction(
+        options,
+        () =>
+          promoteComputeRelease({
+            cuda,
+            cpu: options.cpu,
+            accept: options.accept,
+            recompute: scope.data,
+            note: options.note,
+            apply: options.apply,
+          }),
+        (result) => {
+          printChange(result);
+          printDiff(result.diff);
+          if (result.canary) printVerdict(result.canary);
+          if (result.dry_run) {
+            if (result.recompute) {
+              const { chosen, counts, upper_bound } = result.recompute;
+              if (upper_bound && counts.length > 0) {
+                console.log(
+                  "Counts are an upper bound. Dispatch checks repository tags and available queue capacity.",
+                );
+              }
+              for (const count of counts) {
+                console.log(
+                  terminal(
+                    `${count.recipe} on ${count.input}: none 0, new ${count.new}, all ${count.all} (chosen: ${chosen})`,
+                  ),
+                );
+              }
+            }
+            const added = new Set(
+              result.diff.classification
+                ?.filter(({ change }) => change === "recipe_added")
+                .map(({ recipe }) => recipe),
+            );
+            for (const object of result.objects) printObject(object, true, added);
+          }
+        },
+      );
+    },
   );
 
 for (const action of ["rollback", "clear"] as const) {
@@ -418,6 +450,13 @@ for (const action of ["rollback", "clear"] as const) {
             return writeJson(result.policy, 2);
           }
           printChange(result);
+          if (!clear && result.dry_run && result.pointer) {
+            console.log(
+              terminal(
+                `Recompute scope: ${result.pointer.recompute ?? DEFAULT_PIPELINE_RECOMPUTE}`,
+              ),
+            );
+          }
         },
         clear,
       ),
