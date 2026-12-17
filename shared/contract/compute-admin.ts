@@ -25,9 +25,162 @@ import {
   type ComputeRefusalCode,
   RUNNER_REFUSAL_STATUS,
 } from "../compute-state.js";
-import { type ComputePool, PipelineRecomputeSchema } from "./compute.js";
+import {
+  type ComputePool,
+  INVALID_PIPELINE_RECOMPUTE,
+  PipelineRecomputeSchema,
+} from "./compute.js";
 
 // --- Words -----------------------------------------------------------------------------------
+
+/**
+ * Every refusal word of a pipeline release, with its HTTP status and its sentence, declared once (ADR 0118):
+ * the owner's release routes answer with these (the Worker's `RELEASE_ERRORS` is this table plus the policy's
+ * own `policy_changed`), and a pipeline run refused over its release answers the words of
+ * `PIPELINE_RUN_RELEASE_REFUSALS` with the same status and sentence. Each sentence is true of every
+ * route that sends its word, so it says nothing about a dispatch a release command never makes.
+ */
+export const PIPELINE_RELEASE_REFUSALS = {
+  owner_only: { status: 403, sentence: "Only an owner can change a release." },
+  invalid_body: { status: 400, sentence: "The release request body is invalid." },
+  invalid_recompute: { status: 400, sentence: INVALID_PIPELINE_RECOMPUTE },
+  invalid_digest: {
+    status: 400,
+    sentence: "Use an image digest of the form sha256:<64 lowercase hex digits>.",
+  },
+  invalid_image: { status: 400, sentence: "Use a digest-only image reference." },
+  image_not_first_party: {
+    status: 400,
+    sentence: "Use a nemarorg/nemar-python image from GitHub Container Registry.",
+  },
+  invalid_manifest: { status: 400, sentence: "The image's manifest is invalid." },
+  sif_digest_required: { status: 400, sentence: "A version 1 manifest requires a SIF digest." },
+  sif_digest_refused: { status: 400, sentence: "A version 0 print cannot name a SIF digest." },
+  invalid_sif_digest: {
+    status: 400,
+    sentence: "Use a SIF digest of the form sha256:<64 lowercase hex digits>.",
+  },
+  release_label_differs: {
+    status: 400,
+    sentence: "The release label differs from the image's manifest.",
+  },
+  flavor_differs: { status: 400, sentence: "The image flavor differs from the image's manifest." },
+  provider_not_first_party: {
+    status: 400,
+    sentence: "The image's manifest must name the nemar provider.",
+  },
+  invalid_release: {
+    status: 400,
+    sentence:
+      "Use a release label of 1 to 64 letters, digits, dots, underscores, plus signs or hyphens.",
+  },
+  invalid_note: { status: 400, sentence: "A note must be 1 to 500 characters." },
+  invalid_policy: { status: 400, sentence: "The resulting policy is invalid." },
+  release_exists: {
+    status: 409,
+    sentence: "This image digest already has a different release object.",
+  },
+  release_unknown: { status: 404, sentence: "No release object exists for that digest." },
+  release_unreadable: { status: 409, sentence: "The release object cannot be read." },
+  release_tampered: {
+    status: 409,
+    sentence: "The release object does not match its digest or manifest hash.",
+  },
+  current_release_unreadable: {
+    status: 409,
+    sentence: "The policy's current release object is missing or altered; run release clear.",
+  },
+  /** A promotion's CUDA or CPU slot, or a canary candidate (always the CUDA slot), names the other flavor. */
+  release_flavor: { status: 409, sentence: "The release object's flavor does not match its slot." },
+  /** A release command over a revoked digest, or a run whose promoted or candidate image is revoked. */
+  release_revoked: { status: 409, sentence: "This image digest is revoked." },
+  release_revoked_while_current: {
+    status: 409,
+    sentence: "Move the current release pointer before revoking an image it names.",
+  },
+  release_tuple_shared: {
+    status: 409,
+    sentence: "The candidate must change a recipe version or the engine for each shared tuple.",
+  },
+  release_not_candidate: {
+    status: 409,
+    sentence: "This digest is not the policy's canary candidate.",
+  },
+  no_canary_policy: { status: 409, sentence: "The policy has no canary datasets and recipes." },
+  canary_not_passed: {
+    status: 409,
+    sentence: "The canary has not passed. Use --accept to promote this release anyway.",
+  },
+  release_clear_waiting_jobs: {
+    status: 409,
+    sentence: "Cancel the waiting jobs of revoked images before clearing the release.",
+  },
+  release_mismatch: {
+    status: 409,
+    sentence: "The CUDA and CPU images must name the same release.",
+  },
+  release_incompatible: {
+    status: 409,
+    sentence: "The release is incompatible with the compiled recipe offer.",
+  },
+  owner_changes_need_accept: {
+    status: 409,
+    sentence: "Accept the owner-class changes with --accept to promote this release.",
+  },
+  release_current: { status: 409, sentence: "The policy already names this release." },
+  no_previous_release: {
+    status: 409,
+    sentence: "There is no previous release pointer to restore.",
+  },
+  no_release: { status: 409, sentence: "The policy has no release pointer to clear." },
+  /**
+   * The release record store is not bound, or the promoted or candidate release object is absent, unreadable or
+   * altered: the same word for each, so the sentence names no one cause.
+   */
+  release_unavailable: {
+    status: 503,
+    sentence:
+      "The pipeline release cannot be read or verified. See nemar admin compute release show.",
+  },
+  /** The promoted release recomputes nothing over the eligible datasets. */
+  recompute_none: {
+    status: 409,
+    sentence:
+      "The promoted release recomputes nothing (recompute none); run one dataset with --dataset, or promote with another scope.",
+  },
+  /** The promoted release does not offer this recipe. */
+  recipe_not_in_release: {
+    status: 422,
+    sentence: "The promoted pipeline release does not include this recipe; nothing was dispatched.",
+  },
+  /** The run's bound manifest does not offer the version recorded on its stamp. */
+  release_recipe_mismatch: {
+    status: 409,
+    sentence:
+      "The run's bound release does not offer its recorded recipe version. This mismatch is permanent.",
+  },
+} as const satisfies Record<string, { status: number; sentence: string }>;
+
+export type PipelineReleaseRefusal = keyof typeof PIPELINE_RELEASE_REFUSALS;
+
+/** Whether a word from a response is one of the release words (a CLI matches on the type, not on a copy). */
+export const isPipelineReleaseRefusal = (word: unknown): word is PipelineReleaseRefusal =>
+  typeof word === "string" && Object.hasOwn(PIPELINE_RELEASE_REFUSALS, word);
+
+/** The release words a pipeline run can be refused with; each is in `COMPUTE_PIPELINE_ONLY_REFUSAL_STATUS`. */
+export const PIPELINE_RUN_RELEASE_REFUSALS = [
+  "release_unavailable",
+  "recompute_none",
+  "release_revoked",
+  "release_tuple_shared",
+  "release_not_candidate",
+  "release_unknown",
+  "release_flavor",
+  "recipe_not_in_release",
+  "release_recipe_mismatch",
+] as const satisfies readonly PipelineReleaseRefusal[];
+
+export type PipelineRunReleaseRefusal = (typeof PIPELINE_RUN_RELEASE_REFUSALS)[number];
 
 /** Whose pool it is: a person, one of NEMAR's two platform budgets, or a partner client. */
 export const COMPUTE_POOL_HOLDER_KINDS = ["account", "platform", "partner"] as const;
@@ -146,7 +299,7 @@ export const COMPUTE_ADMIN_ERROR_STATUS = {
   owner_not_proven: 409,
   partner_reservations_open: 409,
   release_pointer_changed: 409,
-  release_revoked_while_current: 409,
+  release_revoked_while_current: PIPELINE_RELEASE_REFUSALS.release_revoked_while_current.status,
   policy_changed: 409,
   stamp_not_found: 404,
 } as const satisfies Record<ComputeAdminErrorCode, number>;
@@ -618,18 +771,16 @@ export const COMPUTE_PIPELINE_ONLY_REFUSAL_STATUS = {
   recipe_not_automatic: 422,
   recipe_placeholder: 422,
   registry_drift: 409,
-  /** The promoted release could not be verified. Nothing was dispatched. */
-  release_unavailable: 503,
-  recompute_none: 409,
-  release_revoked: 409,
-  release_tuple_shared: 409,
-  release_not_candidate: 409,
-  release_unknown: 404,
-  release_flavor: 409,
-  /** The promoted release does not offer this recipe. */
-  recipe_not_in_release: 422,
-  /** The run's bound manifest does not offer the version recorded on its stamp. */
-  release_recipe_mismatch: 409,
+  // The release words a run can be refused with: their statuses are the release table's.
+  release_unavailable: PIPELINE_RELEASE_REFUSALS.release_unavailable.status,
+  recompute_none: PIPELINE_RELEASE_REFUSALS.recompute_none.status,
+  release_revoked: PIPELINE_RELEASE_REFUSALS.release_revoked.status,
+  release_tuple_shared: PIPELINE_RELEASE_REFUSALS.release_tuple_shared.status,
+  release_not_candidate: PIPELINE_RELEASE_REFUSALS.release_not_candidate.status,
+  release_unknown: PIPELINE_RELEASE_REFUSALS.release_unknown.status,
+  release_flavor: PIPELINE_RELEASE_REFUSALS.release_flavor.status,
+  recipe_not_in_release: PIPELINE_RELEASE_REFUSALS.recipe_not_in_release.status,
+  release_recipe_mismatch: PIPELINE_RELEASE_REFUSALS.release_recipe_mismatch.status,
   /** A Zarr recipe over a version older than the newest, whose copy the row does not describe (DM-06). */
   zarr_version_not_newest: 422,
   /** A Zarr recipe over a dataset whose copy is not `ready` with a store. */
@@ -683,22 +834,12 @@ export type ComputePipelineRefusal =
   | ComputeRefusalCode
   | keyof typeof COMPUTE_PIPELINE_ONLY_REFUSAL_STATUS;
 
-export const PIPELINE_RELEASE_REFUSAL_SENTENCES = {
-  release_unavailable:
-    "The promoted pipeline release cannot be read; nothing was dispatched. See nemar admin compute release show.",
-  recompute_none:
-    "The promoted release recomputes nothing (recompute none); run one dataset with --dataset, or promote with another scope.",
-  release_revoked: "This image digest is revoked. Nothing was dispatched.",
-  release_tuple_shared:
-    "The candidate must change a recipe version or the engine for each shared tuple.",
-  release_not_candidate: "This digest is not the policy's canary candidate.",
-  release_unknown: "No release object exists for that digest.",
-  release_flavor: "The candidate release must be a CUDA image.",
-  recipe_not_in_release:
-    "The promoted pipeline release does not include this recipe; nothing was dispatched.",
-  release_recipe_mismatch:
-    "The run's bound release does not offer its recorded recipe version. This mismatch is permanent.",
-} as const;
+/** The sentence of each release word a pipeline run can be refused with, from the one release table. */
+export const PIPELINE_RELEASE_REFUSAL_SENTENCES = Object.fromEntries(
+  PIPELINE_RUN_RELEASE_REFUSALS.map((word) => [word, PIPELINE_RELEASE_REFUSALS[word].sentence]),
+) as {
+  readonly [K in PipelineRunReleaseRefusal]: (typeof PIPELINE_RELEASE_REFUSALS)[K]["sentence"];
+};
 
 /**
  * The HTTP status of each word a pipeline run is refused with, declared once so no route picks its own.

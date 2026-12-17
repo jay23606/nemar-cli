@@ -117,7 +117,7 @@ async function answer(c: Ctx, run: () => Promise<object>) {
     if (err instanceof ReleaseRefusal) {
       return c.json(
         { code: err.code, error: err.message, ...err.details },
-        RELEASE_ERRORS[err.code][0],
+        RELEASE_ERRORS[err.code].status,
       );
     }
     return fail(c, err);

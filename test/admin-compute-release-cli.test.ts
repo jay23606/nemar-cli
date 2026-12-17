@@ -570,7 +570,7 @@ test("CLI revocation previews, applies, explains a refused pipeline run and coun
     "admin",
   );
   expect(refused.exitCode).toBe(1);
-  expect(refused.stdout).toContain("This image digest is revoked. Nothing was dispatched.");
+  expect(refused.stdout).toContain("This image digest is revoked. (release_revoked)");
   const clear = await run(["release", "clear", "--apply"]);
   expect(clear.exitCode).toBe(1);
   expect(clear.stderr).toContain("Waiting jobs of revoked images: 1.");

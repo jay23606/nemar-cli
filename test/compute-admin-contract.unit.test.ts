@@ -846,6 +846,57 @@ describe("compute-admin: the words and constants", () => {
     expect(admin.COMPUTE_ADMIN_ERROR_STATUS.would_exceed_limit).toBe(409);
   });
 
+  test("the release refusal words are declared once, and every other table takes them from it", () => {
+    const release = admin.PIPELINE_RELEASE_REFUSALS;
+    const words = Object.keys(release);
+    // The words a run can be refused with over its release are release words, with the table's status
+    // and sentence: a run-only copy of a status or a sentence is the drift this prevents.
+    expect(Object.keys(admin.PIPELINE_RELEASE_REFUSAL_SENTENCES).sort()).toEqual(
+      [...admin.PIPELINE_RUN_RELEASE_REFUSALS].sort(),
+    );
+    for (const word of admin.PIPELINE_RUN_RELEASE_REFUSALS) {
+      expect([word, admin.PIPELINE_RELEASE_REFUSAL_SENTENCES[word]]).toEqual([
+        word,
+        release[word].sentence,
+      ]);
+      expect([word, admin.COMPUTE_PIPELINE_REFUSAL_STATUS[word]]).toEqual([
+        word,
+        release[word].status,
+      ]);
+    }
+    // A run word that is a release word, or that is named like one, is in the run list: a word added to
+    // the run's statuses and not to the release table (or the other way round) fails here.
+    for (const word of Object.keys(admin.COMPUTE_PIPELINE_ONLY_REFUSAL_STATUS)) {
+      const isRelease = words.includes(word) || /^release_|_release$|_in_release$/.test(word);
+      expect([word, isRelease && admin.isPipelineReleaseRefusal(word)]).toEqual([word, isRelease]);
+      expect([
+        word,
+        isRelease && (admin.PIPELINE_RUN_RELEASE_REFUSALS as readonly string[]).includes(word),
+      ]).toEqual([word, isRelease]);
+    }
+    // A word both tables answer keeps one status.
+    for (const [word, status] of Object.entries(admin.COMPUTE_ADMIN_ERROR_STATUS)) {
+      if (admin.isPipelineReleaseRefusal(word))
+        expect([word, status]).toEqual([word, release[word].status]);
+    }
+    for (const { status } of Object.values(release)) {
+      expect(status).toBeGreaterThanOrEqual(400);
+      expect(status).toBeLessThan(600);
+    }
+    for (const word of ["", "release", "policy_changed", "__proto__", "toString"])
+      expect([word, admin.isPipelineReleaseRefusal(word)]).toEqual([word, false]);
+    // No source file keeps its own copy of a sentence: each one is written once, in shared/.
+    const sources = ["src", "backend/src", "shared"].flatMap((dir) =>
+      [...new Bun.Glob("**/*.ts").scanSync({ cwd: join(import.meta.dir, "..", dir) })].map(
+        (file) => [`${dir}/${file}`, readFileSync(join(import.meta.dir, "..", dir, file), "utf8")],
+      ),
+    );
+    for (const { sentence } of Object.values(release)) {
+      const holders = sources.filter(([, text]) => text.includes(sentence)).map(([file]) => file);
+      expect([sentence, holders.length]).toEqual([sentence, 1]);
+    }
+  });
+
   test("one request moves at most 2^40 milli-SU, far below the largest exact total", () => {
     expect(admin.COMPUTE_REQUEST_MILLI_MAX).toBe(2 ** 40);
     expect(admin.COMPUTE_REQUEST_MILLI_MAX).toBeLessThan(Number.MAX_SAFE_INTEGER / 1000);

@@ -1,6 +1,9 @@
 import { stripVTControlCharacters } from "node:util";
 import { Command } from "commander";
-import { ComputeCanaryVerdictSchema } from "../../shared/contract/compute-admin.js";
+import {
+  ComputeCanaryVerdictSchema,
+  isPipelineReleaseRefusal,
+} from "../../shared/contract/compute-admin.js";
 import { sifFileNameForDigest } from "../../shared/contract/compute-launch.js";
 import {
   DEFAULT_PIPELINE_RECOMPUTE,
@@ -89,20 +92,23 @@ function printChange(result: Change, out = console.log): void {
 function printRefusalDetails(err: unknown): void {
   if (!(err instanceof ApiError)) return;
   const body = err.rawBody as Record<string, unknown> | undefined;
-  if (body?.code === "invalid_manifest" && typeof body.field === "string")
+  if (!body) return;
+  // The word is matched as the shared release type, so a word the table does not declare does not compile.
+  const code = isPipelineReleaseRefusal(body.code) ? body.code : undefined;
+  if (code === "invalid_manifest" && typeof body.field === "string")
     console.error(`Field: ${plain(body.field)}`);
-  if (body?.code === "release_clear_waiting_jobs" && typeof body.count === "number")
+  if (code === "release_clear_waiting_jobs" && typeof body.count === "number")
     console.error(`Waiting jobs of revoked images: ${body.count}.`);
-  if (typeof body?.waiting_revoked_jobs === "number" && body.waiting_revoked_jobs > 0)
+  if (typeof body.waiting_revoked_jobs === "number" && body.waiting_revoked_jobs > 0)
     console.error(`Waiting jobs of this revoked image: ${body.waiting_revoked_jobs}.`);
-  if (body?.code === "canary_not_passed") {
+  if (code === "canary_not_passed") {
     const canary = ComputeCanaryVerdictSchema.safeParse(body.canary);
     if (canary.success) printVerdict(canary.data, console.error);
   }
   if (
-    body?.code === "release_incompatible" ||
-    body?.code === "owner_changes_need_accept" ||
-    body?.code === "canary_not_passed"
+    code === "release_incompatible" ||
+    code === "owner_changes_need_accept" ||
+    code === "canary_not_passed"
   ) {
     if (Array.isArray(body.changes)) {
       for (const change of body.changes) {
