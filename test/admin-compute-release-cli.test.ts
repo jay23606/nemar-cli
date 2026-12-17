@@ -73,7 +73,7 @@ afterEach(() => {
   rmSync(configDir, { recursive: true, force: true });
 });
 
-async function run(args: string[], who: ComputeWho = "owner") {
+async function run(args: string[], who: ComputeWho = "owner", port = server.port) {
   writeFileSync(
     join(configDir, "config.json"),
     JSON.stringify({
@@ -86,7 +86,7 @@ async function run(args: string[], who: ComputeWho = "owner") {
     cwd: root,
     env: {
       NEMAR_CONFIG_DIR: configDir,
-      TEST_API_URL: `http://127.0.0.1:${server.port}`,
+      TEST_API_URL: `http://127.0.0.1:${port}`,
       NEMAR_NO_UPDATE_CHECK: "1",
       NO_COLOR: "1",
       TMPDIR: configDir,
@@ -154,32 +154,64 @@ test("release CLI previews admission and promotion, then reports committed polic
   expect(again.stderr).toContain("The policy has no release pointer to clear.");
 }, 30_000);
 
-test("release show prints image placement and strips terminal escapes from bucket text", async () => {
+test("admit refuses terminal escapes in recipe names and verified show prints image placement", async () => {
   const path = join(configDir, "terminal.print.txt");
   const doc = JSON.parse(await Bun.file(print).text());
   for (const entries of [doc.recipes, doc.inputs, doc.checkpoints]) {
     entries["\u001b[31mclean"] = entries["nemar-floor"];
   }
   writeFileSync(path, JSON.stringify(doc));
-  const admitted = await run([
-    "release",
-    "admit",
-    "--image",
-    image,
-    "--print",
-    path,
-    "--release",
-    "0.1.12",
-    "--apply",
+  const refused = await run(["release", ...admit, "--print", path, "--apply"]);
+  expect(refused.exitCode).toBe(1);
+  expect(refused.stderr.trim().split("\n")).toEqual([
+    "The image's manifest is invalid.",
+    "Field: recipes",
   ]);
+  expect(await h.records.head(releaseObjectKey(digest))).toBeNull();
+
+  const admitted = await run(["release", ...admit, "--apply"]);
   expect(admitted.exitCode, admitted.stderr).toBe(0);
   const shown = await run(["release", "show", digest], "admin");
   expect(shown.exitCode, shown.stderr).toBe(0);
-  expect(shown.stdout).toContain("clean 1.0.0-b6");
+  expect(shown.stdout).toContain("nemar-floor 1.0.0-b6");
   expect(shown.stdout).toContain("Verification: verified");
   expect(shown.stdout).not.toContain("[31m");
   expect(shown.stdout).toContain(`${hex}.sif`);
   expect(shown.stdout).toContain(placement);
+}, 15_000);
+
+test("release show strips terminal escape sequences from a stored legacy response", async () => {
+  const admitted = await run(["release", ...admit, "--apply", "--json"]);
+  expect(admitted.exitCode, admitted.stderr).toBe(0);
+  const { object } = JSON.parse(admitted.stdout);
+  const key = releaseObjectKey(digest);
+  await h.records.put(key, JSON.stringify({ ...object, release: "\u001b[31m0.1.12\u001b[0m" }));
+
+  const unreadable = await run(["release", "show", digest], "admin");
+  expect(unreadable.exitCode, unreadable.stderr).toBe(0);
+  expect(unreadable.stdout).toContain("Verification: unreadable");
+  expect(unreadable.stdout).not.toContain("[31m");
+
+  // Exercise the CLI's own boundary with the older, loose response shape and the actual stored bytes.
+  const legacy = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      if (new URL(req.url).pathname !== `/admin/compute/releases/${encodeURIComponent(digest)}`) {
+        return new Response(null, { status: 404 });
+      }
+      const stored = await h.records.get(key);
+      return Response.json({ object: await stored?.json(), verification: "unreadable" });
+    },
+  });
+  try {
+    const shown = await run(["release", "show", digest], "admin", legacy.port);
+    expect(shown.exitCode, shown.stderr).toBe(0);
+    expect(shown.stdout).toContain(`0.1.12 cuda ${digest}`);
+    for (const prefix of ["\u001b", "[31m", "[0m"]) expect(shown.stdout).not.toContain(prefix);
+  } finally {
+    legacy.stop(true);
+  }
 }, 15_000);
 
 test("release CLI prints the invalid manifest field on stderr", async () => {
@@ -194,25 +226,80 @@ test("release CLI prints the invalid manifest field on stderr", async () => {
   expect(result.stderr).toContain("Field: flavor");
 });
 
-test("release CLI prints every incompatible release refusal on stderr", async () => {
-  const path = join(configDir, "incompatible.print.txt");
-  const doc = JSON.parse(await Bun.file(print).text());
-  for (const entries of [doc.recipes, doc.inputs, doc.checkpoints]) {
-    entries["nemar-x"] = entries["nemar-ica"];
-    delete entries["nemar-ica"];
-  }
-  writeFileSync(path, JSON.stringify(doc));
+test("release promote previews a new recipe and its dispatch constraints", async () => {
+  const path = join(root, "test", "fixtures", "pipeline-release", "v0.1.12-import-cuda.print.txt");
   const created = await run(["release", ...admit, "--print", path, "--apply"]);
+  expect(created.exitCode, created.stderr).toBe(0);
+  const preview = await run(["release", "promote", digest]);
+  expect(preview.exitCode, preview.stderr).toBe(0);
+  expect(preview.stdout).toContain(
+    [
+      `nemar-import 1.0.0-b1 (${engine})`,
+      "Inputs: bids, zarr",
+      "import: load",
+      "New recipe: an administrator's run of one named dataset only, never automatic, products private.",
+    ].join("\n"),
+  );
+  expect(preview.stdout).toContain("nemar-import: recipe_added changed (owner)");
+  expect(await h.env().DB.prepare("SELECT COUNT(*) AS count FROM compute_policy").first()).toEqual({
+    count: 0,
+  });
+});
+
+test("release candidate previews the new recipe and requires --accept to bind it", async () => {
+  const path = join(root, "test", "fixtures", "pipeline-release", "v0.1.12-import-cuda.print.txt");
+  const created = await run(["release", ...admit, "--print", path, "--apply"]);
+  expect(created.exitCode, created.stderr).toBe(0);
+  const args = [
+    "release",
+    "candidate",
+    digest,
+    "--dataset",
+    "nm041001",
+    "--recipe",
+    "nemar-import",
+    "--input",
+    "zarr",
+  ];
+  const preview = await run(args);
+  expect(preview.exitCode, preview.stderr).toBe(0);
+  expect(preview.stdout).toContain(
+    "Recipes added: nemar-import. --accept will be required with --apply.",
+  );
+  const refused = await run([...args, "--apply"]);
+  expect(refused.exitCode).toBe(1);
+  expect(refused.stderr).toContain("nemar-import: recipe_added (owner)");
+  const accepted = await run([...args, "--apply", "--accept"]);
+  expect(accepted.exitCode, accepted.stderr).toBe(0);
+  expect(accepted.stdout).toContain(`Canary candidate ${digest}`);
+}, 15_000);
+
+test("release CLI prints every incompatible release refusal on stderr", async () => {
+  const vector = vectors.valid.find(({ name }) => name === "v0.1.12_two_recipes");
+  if (!vector) throw new Error("two-recipe vector missing");
+  const path = join(configDir, "incompatible.json");
+  const doc = JSON.parse(vector.text);
+  const recipe = {
+    ...doc.pipelines[0],
+    id: "nemar-x",
+    inputs: ["bids"],
+    checkpoints: [{ checkpoint: "import", steps: ["load"] }],
+  };
+  doc.pipelines = [recipe];
+  doc.contract = { launch_spec: 4, progress: 2 };
+  writeFileSync(path, JSON.stringify(doc));
+  const created = await run(["release", ...admit, "--print", path, "--sif", sif, "--apply"]);
   expect(created.exitCode, created.stderr).toBe(0);
   const result = await run(["release", "promote", digest, "--apply"]);
   expect(result.exitCode).toBe(1);
-  expect(result.stderr).toContain("The release is incompatible with the compiled recipe offer.");
-  expect(result.stderr.split("\n")).toEqual(
-    expect.arrayContaining([
-      "nemar-x: unknown_recipe (release)",
-      "nemar-ica: pipeline_removed (owner)",
-    ]),
-  );
+  expect(result.stderr.trim().split("\n")).toEqual([
+    "The release is incompatible with the compiled recipe offer.",
+    "contract: launch_spec (release)",
+    "contract: progress (release)",
+    "nemar-floor: pipeline_removed (owner)",
+    "nemar-ica: pipeline_removed (owner)",
+    "nemar-x: recipe_added (owner)",
+  ]);
 });
 
 test("admit --sif prints the manifest release and show prints the signed SIF reference", async () => {

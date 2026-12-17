@@ -8,12 +8,15 @@ import { LAUNCHER_EXIT_FIRST, LAUNCHER_FAILURE_CODES } from "../shared/compute-s
 import vectors from "../shared/contract/pipeline-manifest-vectors.v1.json";
 import schema from "../shared/contract/pipeline-manifest.v1.schema.json";
 import {
+  MANIFEST_V1,
   classifyReleaseDiff,
   detectManifestFormat,
   parseManifest,
   parseManifestV1,
+  parsePortableManifestV1,
 } from "../shared/contract/pipeline-release";
 import diffVectors from "../shared/contract/pipeline-release-diff-vectors.json";
+import workerDiffExpected from "./fixtures/pipeline-release/first-party-diff-expectations.json";
 
 const validate = new Ajv2020({ strict: true, allErrors: true }).compile(schema);
 
@@ -50,6 +53,13 @@ test("the published v1 schema has its pinned SHA-256", () => {
   );
 });
 
+test("the published v1 vectors have their pinned SHA-256", () => {
+  const path = new URL("../shared/contract/pipeline-manifest-vectors.v1.json", import.meta.url);
+  expect(createHash("sha256").update(readFileSync(path)).digest("hex")).toBe(
+    "f4712014c2786d3af5ece79a66a0a9cfc89a88d183728a8454b39ec1297d340e",
+  );
+});
+
 test("the launcher failure exits still end at 16", () => {
   expect(
     LAUNCHER_EXIT_FIRST + LAUNCHER_FAILURE_CODES.length - 1,
@@ -61,7 +71,8 @@ test.each(vectors.valid)("$name passes schema validation and the parser", ({ tex
   const raw = JSON.parse(text);
   expect(validate(raw), JSON.stringify(validate.errors)).toBe(true);
   expect(conformanceProblem(text, raw as Shape)).toBeNull();
-  expect(parseManifestV1(text).ok).toBe(true);
+  expect(parsePortableManifestV1(text).ok).toBe(true);
+  if (raw.provider === "nemar") expect(parseManifestV1(text).ok).toBe(true);
 });
 
 const semanticReasons = new Set([
@@ -78,11 +89,13 @@ test.each(vectors.invalid)("$name fails conformance and the parser", ({ text, re
   const schemaValid = validate(raw);
   expect(schemaValid, JSON.stringify(validate.errors)).toBe(semanticReasons.has(reason));
   if (schemaValid) expect(conformanceProblem(text, raw as Shape)).toBe(reason);
-  expect(parseManifestV1(text)).toEqual({ ok: false, reason });
+  expect(parsePortableManifestV1(text)).toEqual({ ok: false, reason });
 });
 
 function parsed(text: string) {
-  const result = parseManifest(detectManifestFormat(text), text);
+  const format = detectManifestFormat(text);
+  const result =
+    format === MANIFEST_V1 ? parsePortableManifestV1(text) : parseManifest(format, text);
   if (!result.ok) throw new Error(JSON.stringify(result));
   return result.manifest;
 }
@@ -90,15 +103,30 @@ function parsed(text: string) {
 test.each(diffVectors)("$name classifies the release diff in order", (vector) => {
   // Both current compiled recipes offer both inputs. Narrow the traits for the refusal vector.
   const overrides: Record<string, string[]> | undefined = vector.current.compiled_inputs;
-  const registry =
-    overrides &&
-    RECIPE_TRAITS.map((recipe) => {
-      const offered = overrides[recipe.name];
-      return offered
-        ? { ...recipe, inputs: recipe.inputs.filter((kind) => offered.includes(kind)) }
-        : recipe;
-    });
+  const registry = RECIPE_TRAITS.map((recipe) => {
+    const offered = overrides?.[recipe.name];
+    return offered
+      ? { ...recipe, inputs: recipe.inputs.filter((kind) => offered.includes(kind)) }
+      : recipe;
+  });
   expect(
-    classifyReleaseDiff(parsed(vector.current.text), parsed(vector.candidate), registry),
+    classifyReleaseDiff(parsed(vector.current.text), parsed(vector.candidate), {
+      registry,
+      firstParty: false,
+    }),
   ).toEqual(vector.expected);
 });
+
+test.each(workerDiffExpected)(
+  "$name also has a first-party Worker verdict",
+  ({ name, expected }) => {
+    const vector = diffVectors.find((entry) => entry.name === name);
+    if (!vector) throw new Error(`Missing published inputs for ${name}`);
+    expect(
+      classifyReleaseDiff(parsed(vector.current.text), parsed(vector.candidate), {
+        registry: RECIPE_TRAITS,
+        firstParty: true,
+      }),
+    ).toEqual(expected);
+  },
+);

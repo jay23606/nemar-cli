@@ -197,10 +197,11 @@ export async function admitRelease(
     throw new ReleaseRefusal("image_not_first_party");
   const text = manifestText(manifestRaw);
   const parsed = parseManifest(detectManifestFormat(text), text);
-  if (!parsed.ok)
-    throw new ReleaseRefusal("invalid_manifest", {
-      field: "reason" in parsed ? parsed.reason : parsed.field,
-    });
+  if (!parsed.ok) {
+    const field = "reason" in parsed ? parsed.reason : parsed.field;
+    if (field === "provider_not_first_party") throw new ReleaseRefusal(field);
+    throw new ReleaseRefusal("invalid_manifest", { field });
+  }
   const manifest = parsed.manifest;
   if (expectedFlavor !== undefined && expectedFlavor !== manifest.flavor)
     throw new ReleaseRefusal("flavor_differs");
@@ -208,7 +209,6 @@ export async function admitRelease(
   if (manifest.format === MANIFEST_V1) {
     if (expectedRelease !== undefined && expectedRelease !== manifest.release)
       throw new ReleaseRefusal("release_label_differs");
-    if (manifest.provider !== "nemar") throw new ReleaseRefusal("provider_not_first_party");
     if (sifDigest === undefined) throw new ReleaseRefusal("sif_digest_required");
     if (!COMPUTE_IMAGE_DIGEST_RE.test(sifDigest)) throw new ReleaseRefusal("invalid_sif_digest");
     release = manifest.release;
@@ -419,7 +419,7 @@ export async function setCandidate(
   env: ReleaseEnv,
   ownerId: number,
   digest: string,
-  input: Change & { canary?: PipelineCanarySettings },
+  input: Change & { canary?: PipelineCanarySettings; accept?: boolean },
 ) {
   const current = await getPolicy(env.DB);
   refuseRevoked(current.policy, digest);
@@ -427,6 +427,19 @@ export async function setCandidate(
   if (!canary) throw new ReleaseRefusal("no_canary_policy");
   const { object, manifest } = await verifiedRelease(env, digest);
   if (object.flavor !== "cuda") throw new ReleaseRefusal("release_flavor");
+  const baseline = await currentManifest(env, pointerOf(current.policy));
+  const { classification: changes, refusals } = releaseDiffView(baseline, manifest);
+  if (changes.some((entry) => entry.class === "release"))
+    throw new ReleaseRefusal("release_incompatible", { changes, refusals });
+  const added = changes
+    .filter(({ change }) => change === "recipe_added")
+    .map(({ recipe }) => recipe);
+  if (input.apply && input.accept !== true && added.length)
+    throw new ReleaseRefusal(
+      "owner_changes_need_accept",
+      { changes },
+      "Accept the added recipes with --accept to bind this candidate.",
+    );
   const candidate = entryOf(object);
   const policy = {
     ...current.policy,
@@ -434,9 +447,15 @@ export async function setCandidate(
   };
   const conflict = await candidateTupleConflict(env, policy, manifest);
   if (conflict) throw new ReleaseRefusal(conflict);
+  const note =
+    input.note ??
+    (added.length
+      ? `candidate ${object.release} bound; recipes added: ${added.join(", ")}`
+      : undefined);
   return {
-    ...(await writeReleasePolicy(env, ownerId, current, policy, input, "candidate")),
+    ...(await writeReleasePolicy(env, ownerId, current, policy, { ...input, note }, "candidate")),
     candidate,
+    changes,
   };
 }
 
@@ -574,6 +593,15 @@ export async function promoteRelease(
       refusals: diff.refusals,
     });
   const canary = await canaryVerdict(env, input.cuda, current.policy, cuda.manifest);
+  const added = [
+    ...new Set(
+      diff.classification
+        .filter(({ change, class: kind }) => change === "recipe_added" && kind === "owner")
+        .map(({ recipe }) => recipe),
+    ),
+  ];
+  if (input.apply && input.accept !== true && added.length)
+    throw new ReleaseRefusal("owner_changes_need_accept", { changes: diff.classification, canary });
   if (input.apply && input.accept !== true && canary.verdict !== "passed")
     throw new ReleaseRefusal("canary_not_passed", { canary, changes: diff.classification });
   if (
@@ -584,7 +612,9 @@ export async function promoteRelease(
     throw new ReleaseRefusal("owner_changes_need_accept", { changes: diff.classification, canary });
   const result = await writeReleasePolicy(env, ownerId, current, policy, {
     ...input,
-    note: input.note ?? `release ${release} promoted`,
+    note:
+      input.note ??
+      `release ${release} promoted${added.length ? `; recipes added: ${added.join(", ")}` : ""}`,
   });
   return { ...result, diff, canary, objects: cpu ? [cuda.object, cpu.object] : [cuda.object] };
 }
