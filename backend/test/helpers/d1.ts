@@ -13,10 +13,13 @@ import { join } from "node:path";
 
 const MIGRATIONS_DIR = join(import.meta.dir, "../../src/db/migrations");
 
-function migrate(db: Database): Database {
-  for (const file of readdirSync(MIGRATIONS_DIR)
+function migrate(
+  db: Database,
+  files = readdirSync(MIGRATIONS_DIR)
     .filter((f) => f.endsWith(".sql"))
-    .sort()) {
+    .sort(),
+): Database {
+  for (const file of files) {
     db.exec(readFileSync(join(MIGRATIONS_DIR, file), "utf-8"));
   }
   return db;
@@ -29,7 +32,8 @@ function migrate(db: Database): Database {
 let template: Uint8Array | undefined;
 let templateWithForeignKeys: Uint8Array | undefined;
 
-export function freshDb(): Database {
+export function freshDb(files?: string[]): Database {
+  if (files !== undefined) return migrate(new Database(":memory:"), files);
   template ??= migrate(new Database(":memory:")).serialize();
   return Database.deserialize(template);
 }
@@ -87,7 +91,7 @@ export function openMigratedDb(
       );
     }
     db.exec(
-      `CREATE TABLE ${APPLIED_MIGRATIONS_TABLE} (file TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now')))`,
+      "CREATE TABLE _applied_migrations (file TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now')))",
     );
   }
   const recorded = new Set(

@@ -51,10 +51,15 @@ import { ensureLocalMainBranch, getCurrentBranch } from "../git-annex/repo-state
 import { runCommand } from "../git-annex/run-command.js";
 import {
   type S3Credentials,
+  TEST_S3_ENDPOINT_ENV,
+  annexRemoteExists,
+  annexUuidPreflightAction,
   awsCredentialEnv,
   buildS3RemoteArgs,
   clearAnnexCredentials,
   configureS3Remote,
+  fetchOriginAnnexBranch,
+  preflightBucketAnnexUuid,
   toS3Credentials,
 } from "../git-annex/s3-remote.js";
 import {
@@ -590,30 +595,12 @@ export async function listAnnexedPaths(
   return new Set(stdout.split("\0").filter(Boolean));
 }
 
-/**
- * Every annexed working-tree path with its key, whether or not the content is here, for the
- * size check. NUL-separated on both sides for the reason `listAnnexedPaths` is: a file name
- * may contain a newline, and a line-split list would lose that file's key, which the size
- * check must then treat as a file it could not check. The separator is written `\000`:
- * git-annex's format reads an octal escape as that byte and prints `\0` as a literal zero
- * (measured on 10.20261113). Throws when git-annex cannot be read or its answer does not
- * pair up, which is also what a git-annex that read the escape differently would produce.
- */
-export async function listAnnexedPathKeys(absolutePath: string): Promise<Map<string, string>> {
-  const { stdout, stderr, exitCode } = await runCommand(
-    ["git", "annex", "find", "--include", "*", "--format=${key}\\000${file}\\000"],
-    { cwd: absolutePath },
-  );
-  if (exitCode !== 0) {
-    throw new Error(commandFailure("git annex find", stderr, exitCode));
-  }
-  return parsePathKeys(stdout);
-}
+export { parsePathKeys } from "../git-annex/transfer.js";
 
 /**
  * The keys of the current tree that the location log records at `remote` (a name or a uuid),
  * read from the git-annex branch without contacting the remote. Keys are asked for directly,
- * NUL-separated as in {@link listAnnexedPathKeys}: no path is involved, so a file name with a
+ * NUL-separated as in {@link listAnnexedKeys}: no path is involved, so a file name with a
  * newline cannot drop its key. Throws when git-annex cannot be read, so no caller decides
  * from an empty set.
  */
@@ -631,31 +618,6 @@ export async function listImportedKeysAtRemote(
     );
   }
   return new Set(stdout.split("\0").filter(Boolean));
-}
-
-/**
- * `key NUL path NUL` pairs, as {@link listAnnexedPathKeys} asks git-annex for them, to `path ->
- * key`. Throws on anything that does not pair up exactly (no final NUL, an odd number of fields,
- * an empty key or path): a listing that lost a file must not read as a shorter dataset. Pure;
- * exported for its unit test.
- */
-export function parsePathKeys(stdout: string): Map<string, string> {
-  const keys = new Map<string, string>();
-  if (stdout === "") return keys;
-  const fields = stdout.split("\0");
-  // A trailing NUL leaves one empty field at the end.
-  if (fields.pop() !== "" || fields.length % 2 !== 0) {
-    throw new Error("git annex find gave keys and paths that do not pair up");
-  }
-  for (let i = 0; i < fields.length; i += 2) {
-    const key = fields[i] as string;
-    const path = fields[i + 1] as string;
-    if (key === "" || path === "") {
-      throw new Error("git annex find gave an empty key or path");
-    }
-    keys.set(path, key);
-  }
-  return keys;
 }
 
 /**
@@ -1730,7 +1692,7 @@ export async function copyAnnexedToRemote(args: {
   > => {
     let keys: Map<string, string>;
     try {
-      keys = await listAnnexedPathKeys(absolutePath);
+      keys = await listAnnexedKeys(absolutePath);
     } catch (keyError) {
       return {
         outcome: unverifiable(
@@ -2486,21 +2448,59 @@ function openS3Remote(
       publicUrl: datasetInfo.s3_config.public_url,
       ...(testEndpoint ? { testEndpoint } : {}),
     };
-    const s3Result = await configureS3Remote(
-      absolutePath,
-      config,
-      toS3Credentials(creds.credentials),
-    );
+    const credentials = toS3Credentials(creds.credentials);
+    let adoptUuid: string | undefined;
+    if (!(await annexRemoteExists(absolutePath, S3_REMOTE_NAME))) {
+      const origin = await fetchOriginAnnexBranch(absolutePath);
+      const preflight = annexUuidPreflightAction(
+        await preflightBucketAnnexUuid(absolutePath, {
+          bucket: config.bucket,
+          prefix: config.prefix,
+          region: config.region,
+          originAnnex: origin.state,
+          env: {
+            ...awsCredentialEnv(credentials),
+            ...(testEndpoint ? { [TEST_S3_ENDPOINT_ENV]: testEndpoint } : {}),
+          },
+          adoptWhenNothingPushed: true,
+        }),
+      );
+      if ("refuse" in preflight) {
+        spinner.fail(preflight.refuse);
+        console.log(
+          chalk.dim(
+            "  Nothing was configured or uploaded; re-running will not help. Send this message to the NEMAR administrators.",
+          ),
+        );
+        return FAIL;
+      }
+      if ("warn" in preflight) {
+        console.warn(`${preflight.warn}${origin.error ? ` (${origin.error})` : ""}`);
+      }
+      if ("adopt" in preflight) {
+        adoptUuid = preflight.adopt;
+        spinner.text = "Adopting the S3 remote an interrupted upload left (nothing was pushed)";
+      }
+    }
+    const s3Result = await configureS3Remote(absolutePath, config, credentials, undefined, {
+      adoptUuid,
+    });
     if (!s3Result.success) {
       spinner.fail(`Failed to configure S3 remote: ${s3Result.error}`);
       console.log(chalk.dim("  Re-run the command to retry."));
       return FAIL;
     }
+    if (adoptUuid) {
+      const uuid = await getRemoteUuid(absolutePath, S3_REMOTE_NAME);
+      if (uuid !== adoptUuid) {
+        spinner.fail(
+          `Expected adopted nemar-s3 uuid ${adoptUuid}; git-annex reports ${uuid ?? "none"}.`,
+        );
+        return FAIL;
+      }
+    }
     spinner.succeed("S3 remote configured");
-    const lease = leaseFromResponse(
-      toS3Credentials(creds.credentials),
-      creds.credentials.expiration,
-    );
+    const lease = leaseFromResponse(credentials, creds.credentials.expiration);
     return ok({
       credentials: lease.credentials,
       lease,
@@ -2514,10 +2514,7 @@ function openS3Remote(
       remoteIdentity: JSON.stringify([S3_REMOTE_NAME, buildS3RemoteArgs(config)]),
       // The backend's bucket, region and prefix, and its marker read with these credentials:
       // never the local config's `s3_config`, which a resumed upload reads from disk.
-      expectedRemotes: expectedFromS3Config(
-        creds.s3,
-        awsCredentialEnv(toS3Credentials(creds.credentials)),
-      ),
+      expectedRemotes: expectedFromS3Config(creds.s3, awsCredentialEnv(credentials)),
       // Listed where the BACKEND says the dataset's objects are, with the lease current at the
       // time: never the local config, the environment's AWS keys or an endpoint of its own. A
       // backend prefix that is not the one the remote was just configured for is refused.
