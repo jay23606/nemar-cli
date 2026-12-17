@@ -102,6 +102,7 @@ import { deleteDatasetCascade } from "./services/deletion";
 import { reconcileReservedVersionDois } from "./services/doi-reconcile";
 import {
   getAdminEmailsForCategory,
+  isMailConfigured,
   resolveEmailConfig,
   sendExemplarInvariantAlertEmail,
   sendStalenessAdminReviewEmail,
@@ -142,6 +143,7 @@ import {
 } from "./services/neurobagel-verify";
 import { getActiveNotices } from "./services/notices";
 import { logoutTickLogLine, runOidcLogoutRetryTick } from "./services/oidc-logout";
+import { sweepStuckPullRequestChecks } from "./services/pr-check-sweep";
 import { sweepStalePrReviews } from "./services/pr-review";
 import type { GateDefer } from "./services/public-gate";
 import { resumeCappedDenials, sendAutoDenyDigest } from "./services/publication-auto-deny";
@@ -175,6 +177,7 @@ import {
 import { setWorkerRouteSource } from "./services/worker-route-table";
 import { publishZarrCatalog } from "./services/zarr-catalog";
 import { runZarrFidelitySweep } from "./services/zarr-fidelity-sweep";
+import { runZarrStaleConversionSweep } from "./services/zarr-stale-conversion-sweep";
 import type { Bindings, Variables } from "./types/bindings";
 
 // Create the API app with all routes
@@ -593,7 +596,7 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
         );
         // Active escalation: a silent public data exposure must page a human, not
         // sit in Worker Logs until someone happens to read them.
-        if (env.RESEND_API_KEY) {
+        if (isMailConfigured(env)) {
           try {
             const emailCfg = resolveEmailConfig(env);
             const adminEmails = await getAdminEmailsForCategory(db, "publication_request", env);
@@ -601,7 +604,6 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
               await sendExemplarInvariantAlertEmail(
                 adminEmails,
                 leakCount,
-                env.RESEND_API_KEY,
                 emailCfg.fromEmail,
                 emailCfg.replyTo,
                 emailCfg.isDev,
@@ -611,6 +613,10 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
           } catch (emailErr) {
             console.error("[cleanup] failed to send exemplar-invariant alert email:", emailErr);
           }
+        } else {
+          console.error(
+            "[cleanup] exemplar-invariant alert skipped: the EMAIL send_email binding is not configured",
+          );
         }
       }
     } catch (err) {
@@ -674,7 +680,7 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
   // PRODUCTION ONLY (epic #923 Phase 7). The candidate query matches nm* rows
   // directly and the dev/staging D1 is a partial prod mirror carrying real
   // datasets and real owner addresses, while the dev worker holds a live
-  // RESEND_API_KEY. applyDevWrap only prefixes "[DEV]" on the subject; it does
+  // EMAIL binding, which restricts senders, not recipients. applyDevWrap only prefixes "[DEV]" on the subject; it does
   // not suppress or redirect delivery, so running this outside production mails
   // real researchers a "your dataset will be deleted in N days" notice.
   if (isNonProductionEnv(env)) {
@@ -746,10 +752,10 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
 
       if (candidates.results.length > 0) {
         const emailCfg = resolveEmailConfig(env);
-        const canEmail = Boolean(env.RESEND_API_KEY);
+        const canEmail = isMailConfigured(env);
         if (!canEmail) {
           console.error(
-            "Scheduled cleanup: RESEND_API_KEY is not set — staleness notifications are skipped and will retry next run.",
+            "Scheduled cleanup: the EMAIL send_email binding is not configured; staleness notifications are skipped and will retry next run.",
           );
         }
         // Fetch admin emails in its own boundary: a D1 hiccup here must not abort
@@ -772,7 +778,7 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
               // Past the deadline: notify admins once, then leave it for a manual
               // `nemar admin dataset delete`. Advance the flag ONLY when an admin
               // was actually reached, so a transient send failure or a missing
-              // RESEND key retries next run instead of silently burying the
+              // EMAIL binding retries next run instead of silently burying the
               // dataset (the failure mode that lost nm000111/116/117 one step up).
               if (!row.admin_notified_at) {
                 let handled = false;
@@ -788,7 +794,6 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
                     row.name,
                     row.owner_email,
                     row.warn_stage,
-                    env.RESEND_API_KEY,
                     emailCfg.fromEmail,
                     emailCfg.replyTo,
                     emailCfg.isDev,
@@ -811,7 +816,7 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
 
             // Inside the window: email the owner once per threshold crossed.
             // Advance the stage ONLY when the warning was actually delivered (or
-            // there is no owner address to reach), so a Resend outage retries.
+            // there is no owner address to reach), so a binding outage retries.
             const stage = warningStageForDaysLeft(daysLeft);
             if (stage !== null && stage !== row.warn_stage) {
               let handled = false;
@@ -829,7 +834,6 @@ async function scheduledCleanup(env: Bindings): Promise<void> {
                     row.name,
                     daysLeft,
                     deletionDate(row.effective_activity),
-                    env.RESEND_API_KEY,
                     emailCfg.fromEmail,
                     emailCfg.replyTo,
                     emailCfg.isDev,
@@ -1113,6 +1117,26 @@ const workerHandlers = recordHandlerFailures({
                 "[import-release-sweep] sweep failed:",
                 err instanceof Error ? (err.stack ?? err.message) : err,
               ),
+            )
+            // Run after sweepHeldImports finishes so mirror BIDS blocks release there first, then
+            // retry CI-pending publication requests with the existing cap, budget and mirror rule.
+            .then(() =>
+              beat("publication-pending-sweep", () =>
+                sweepBlockedBidsValidationRequests(env, undefined, undefined, undefined, {
+                  ciPendingOnly: true,
+                }),
+              )
+                .then((r) => {
+                  const line = `[publication-pending-sweep] scanned=${r.scanned} unblocked=${r.unblocked} errors=${r.errors} deferred=${r.deferred}`;
+                  if (r.errors > 0) console.error(line);
+                  else if (r.scanned > 0) console.log(line);
+                })
+                .catch((err) =>
+                  console.error(
+                    "[publication-pending-sweep] failed:",
+                    err instanceof Error ? (err.stack ?? err.message) : err,
+                  ),
+                ),
             ),
         );
       }
@@ -1535,6 +1559,24 @@ const workerHandlers = recordHandlerFailures({
               ),
             ),
         );
+        // Production-only by AGENTS.md's default and absent from DEV_CRON_ALLOWLIST.
+        // The sweep also skips non-production itself and only writes D1 (no mail, GitHub or bucket).
+        ctx.waitUntil(
+          beat("zarr-stale-conversion-sweep", () => runZarrStaleConversionSweep(env))
+            .then((r) => {
+              if (r && r.seen + r.failed > 0) {
+                console.log(
+                  `[zarr-stale-conversion-sweep] seen=${r.seen} failed=${r.failed} requeued=${r.requeued}`,
+                );
+              }
+            })
+            .catch((err) =>
+              console.error(
+                "[zarr-stale-conversion-sweep] sweep failed:",
+                err instanceof Error ? (err.stack ?? err.message) : err,
+              ),
+            ),
+        );
         // Production-only by AGENTS.md's default and absent from DEV_CRON_ALLOWLIST:
         // it files and closes an issue on the shared nemarDatasets organization.
         if (canRunHeartbeatCheck(env)) {
@@ -1561,7 +1603,7 @@ const workerHandlers = recordHandlerFailures({
     // `xx0999NN` exemplars plus the private E2E dataset) and must stay that way.
     // The reason for this allowlist survives that purge: the `users` table was
     // NOT purged (it still holds ~609 real email addresses), the dev worker
-    // holds a real RESEND_API_KEY, and the nemarDatasets GitHub org is SHARED
+    // holds a live EMAIL binding that restricts senders, not recipients, and the nemarDatasets GitHub org is SHARED
     // between prod and dev because the org name is hardcoded rather than
     // environment-scoped. So a daily job that selects rows by generic predicates
     // can still email real people or destroy a real repo. Only jobs proven safe
@@ -1686,6 +1728,9 @@ const workerHandlers = recordHandlerFailures({
             ),
           ),
       );
+      // Production-only: reads and dispatches against the shared nemarDatasets org.
+      // Does nothing until the owner sets CENTRAL_CHECK_DISPATCH to "1".
+      ctx.waitUntil(beat("pr-check-sweep", () => sweepStuckPullRequestChecks(env)));
       // #2011 (epic #2005 phase A6, ADR 0118): NEMAR's own pipelines. Dispatches the automatic recipes
       // over the datasets they have not been run over, within the owner's daily and live caps, and
       // syncs the stamps first. PRODUCTION-ONLY, and deliberately NOT in DEV_CRON_ALLOWLIST: it makes

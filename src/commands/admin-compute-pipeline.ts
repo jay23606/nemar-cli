@@ -64,6 +64,7 @@ import {
   getComputeRunQuality,
   runComputePipeline,
 } from "../lib/api/compute.js";
+import { writeJson } from "../lib/json-output.js";
 import { plain } from "../lib/terminal-text.js";
 
 const say = (line: string): void => console.log(line);
@@ -72,6 +73,10 @@ const RECIPE_RE = /^[a-z][a-z0-9-]{0,63}$/;
 
 /** A fixed word, made plain before it reaches a terminal. */
 const word = (value: string): string => plain(value);
+
+function memoryNeed(memoryMb: number | undefined): string {
+  return memoryMb === undefined ? "" : `, needs ${memoryMb.toLocaleString("en-US")} MiB`;
+}
 
 /** One dataset's outcome on a line. */
 function resultLine(r: ComputePipelineResult): string {
@@ -86,7 +91,7 @@ function resultLine(r: ComputePipelineResult): string {
   }
   const blocked =
     r.blocked_by && r.blocked_by.length > 0 ? ` [${r.blocked_by.map(word).join(", ")}]` : "";
-  return `  ${word(r.dataset_id)}${r.version ? ` ${word(r.version)}` : ""}: refused, ${word(r.code ?? "?")}${blocked}`;
+  return `  ${word(r.dataset_id)}${r.version ? ` ${word(r.version)}` : ""}: refused, ${word(r.code ?? "?")}${blocked}${memoryNeed(r.memory_mb)}`;
 }
 
 /** What a run had room for, and what bounded it, in words a person reads (the fixed words are the Worker's). */
@@ -152,7 +157,9 @@ function printRun(res: ComputePipelineRunResponse): void {
           ? ` [${res.blocked.blocked_by.map(word).join(", ")}]`
           : "";
       const reason = res.blocked.reason ? `, reason ${word(res.blocked.reason)}` : "";
-      say(`  blocked: ${word(res.blocked.code)}${terms}${reason}`);
+      say(
+        `  blocked: ${word(res.blocked.code)}${terms}${reason}${memoryNeed(res.blocked.memory_mb)}`,
+      );
     }
     if (res.blocked_by_term) {
       const rows = Object.entries(res.blocked_by_term).filter(([, n]) => Number(n) > 0);
@@ -376,7 +383,7 @@ pipelineCommand
       if (o.dryRun === true) request.dry_run = true;
       try {
         const res = await runComputePipeline(request);
-        if (json) console.log(JSON.stringify(res, null, 2));
+        if (json) await writeJson(res, 2);
         else printRun(res);
       } catch (err) {
         const refusal = computeRefusalCode(err);
@@ -386,7 +393,8 @@ pipelineCommand
               ? `, blocked by ${refusal.blockedBy.map(word).join(", ")}`
               : "";
           const reason = refusal.reason ? `, reason ${word(refusal.reason)}` : "";
-          failMessage(`${err.message} (${word(refusal.code)}${terms}${reason})`, {
+          const memory = json ? "" : memoryNeed(refusal.memoryMb);
+          failMessage(`${err.message} (${word(refusal.code)}${terms}${reason}${memory})`, {
             json,
             answered: true,
           });
@@ -463,7 +471,7 @@ pipelineCommand
           before,
         });
         if (json) {
-          console.log(JSON.stringify(res, null, 2));
+          await writeJson(res, 2);
           return;
         }
         if (res.stamps.length === 0) say("no stamps");
@@ -701,7 +709,7 @@ pipelineCommand
           sync: o.sync !== false,
         });
         if (json) {
-          console.log(JSON.stringify(res, null, 2));
+          await writeJson(res, 2);
           return;
         }
         printGrid(res);
@@ -771,7 +779,7 @@ pipelineCommand
     try {
       const res = await getComputePipelineRun(id);
       if (json) {
-        console.log(JSON.stringify(res, null, 2));
+        await writeJson(res, 2);
         return;
       }
       printRunDetail(res);
@@ -869,7 +877,7 @@ pipelineCommand
     try {
       const res = await getComputeRunQuality(id, o.after);
       if (json) {
-        console.log(JSON.stringify(res, null, 2));
+        await writeJson(res, 2);
         return;
       }
       printRunQuality(res);

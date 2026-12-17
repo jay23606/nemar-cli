@@ -219,8 +219,9 @@ const ENTRIES: HeartbeatEntry[] = [
   // `scheduled()`, the MeSH mirror's trigger.
   worker("mesh-sync", "mesh"),
 
-  // `scheduled()`, the held-import release trigger.
+  // `scheduled()`, the held-import release trigger, in call order.
   worker("import-release-sweep", "import-release", "production", HALF_HOUR),
+  worker("publication-pending-sweep", "import-release", "production", HALF_HOUR),
 
   // `scheduled()`, the 30-minute trigger, in call order.
   worker("auto-import", "30m"),
@@ -243,6 +244,7 @@ const ENTRIES: HeartbeatEntry[] = [
   // `[compute-tenant]` tags the live sweep here and the week sweep below.
   worker("compute-tenant-live", "30m"),
   worker("oidc-logout", "30m"),
+  worker("zarr-stale-conversion-sweep", "30m"),
   worker("heartbeat-check", "30m", "production", DAY),
 
   // `scheduled()`, the daily trigger, in call order.
@@ -254,6 +256,7 @@ const ENTRIES: HeartbeatEntry[] = [
   worker("auto-deny-digest", "daily"),
   worker("repull-dispatch", "daily"),
   worker("repull-scheduler", "daily"),
+  worker("pr-check-sweep", "daily"),
   worker("compute-pipeline-dispatch", "daily"),
   worker("compute-tenant-week", "daily"),
   worker("compute-retention", "daily"),

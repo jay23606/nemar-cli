@@ -130,9 +130,7 @@ export interface PublishRequestsResponse {
     prescreen_reasons?: string | null;
     prescreen_issue_url?: string | null;
     // #1408: 1 when this request asks for an ANONYMOUS release rather than a
-    // publication. The route spreads `pr.*`, so the column was already on the
-    // wire and merely unrendered -- which left an admin approving the two
-    // outcomes from an identical line.
+    // publication. The list names this column, so clients can distinguish the outcomes.
     anonymous?: number | null;
     identifier_screen?: IdentifierScreenView;
     // The review of the request (ADR 0102), re-derived by the Worker on every list. Optional
@@ -141,12 +139,11 @@ export interface PublishRequestsResponse {
     // ADR 0080: a web approval holds the request (a live lease), so an administrator's approval
     // would run beside it. Already on the wire; optional for the same reason.
     approval_in_flight?: boolean;
-    // The request's block reason when it is blocked (`pr.*` carries the column).
+    // The request's block reason when it is blocked.
     block_reason?: string | null;
-    // The depositor's resubmission note and the denial this request answers (ADR 0139, decision
-    // 5; `pr.*` carries both columns). Absent from an older backend, which means unknown.
+    // The depositor's note (decision 5 of "A confirmed review fail denies a publication request automatically, and says so").
+    // Absent from an older backend, which means unknown. The review detail names the denial it answers.
     resubmission_note?: string | null;
-    previous_request_id?: number | null;
   }>;
   count: number;
 }
@@ -173,6 +170,7 @@ export interface PublishRequestResponse {
   // Whether the note sent with the request was recorded (ADR 0139, decision 5). Echoed like
   // `anonymous`; absent from an older backend, which means unknown, never "dropped".
   resubmission_note_recorded?: boolean;
+  upstream_source_derived?: { previous: string | null; current: string };
   identifier_screen?: IdentifierScreenView;
   request_notice?: string[];
 }
@@ -882,6 +880,8 @@ export async function approvePublication(
           `/admin/publish/${datasetId}/approve`,
           {
             method: "POST",
+            // Approval owns its resume-aware retry ladder.
+            retryTransient: false,
             headers: {
               "Content-Type": "application/json",
               // #1604: the proof that this run is the web click's, on every call of it (the

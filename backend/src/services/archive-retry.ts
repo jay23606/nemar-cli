@@ -143,6 +143,16 @@ export function datasetHasVersionSql(table: "d" | "datasets"): string {
 }
 
 /**
+ * Latest recorded version string from `dataset_versions` for a `datasets` row.
+ * Shared by `ARCHIVE_RETRY_SWEEP_QUERY` and the availability-report sweep's
+ * version-source expression so all three subqueries stay identical.
+ */
+export function latestRecordedVersionSql(table: "d" | "datasets"): string {
+  return `(SELECT version FROM dataset_versions dv WHERE dv.dataset_id = ${table}.dataset_id
+          ORDER BY created_at DESC LIMIT 1)`;
+}
+
+/**
  * Candidate query for the daily sweep. Exported so the test asserts the exact
  * WHERE logic against a real SQLite db. Binds `MAX_ARCHIVE_RETRIES`.
  *
@@ -163,8 +173,7 @@ export function datasetHasVersionSql(table: "d" | "datasets"): string {
  */
 export const ARCHIVE_RETRY_SWEEP_QUERY = `SELECT d.dataset_id, d.latest_version_doi, d.archive_retry_count,
          d.file_size, d.total_files,
-         (SELECT version FROM dataset_versions dv WHERE dv.dataset_id = d.dataset_id
-          ORDER BY created_at DESC LIMIT 1) AS recorded_version
+         ${latestRecordedVersionSql("d")} AS recorded_version
    FROM datasets d
   WHERE d.archive_status = 'failed'
     AND ${datasetHasVersionSql("d")}
@@ -247,9 +256,7 @@ export async function archiveRetrySweep(env: Bindings): Promise<void> {
     const policy = shouldSkipArchive({ totalBytes: row.file_size, totalFiles: row.total_files });
     if (policy.skip) {
       try {
-        await env.DB.prepare(ARCHIVE_SKIP_UPDATE_SQL)
-          .bind(policy.reason ?? "archive skipped (size policy)", row.dataset_id)
-          .run();
+        await env.DB.prepare(ARCHIVE_SKIP_UPDATE_SQL).bind(policy.reason, row.dataset_id).run();
         overPolicy++;
       } catch (err) {
         console.error(

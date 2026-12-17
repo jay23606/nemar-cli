@@ -235,7 +235,7 @@ describe("the registry", () => {
 });
 
 /**
- * What the nemar-process v0.1.12 CPU image reports as `nemar-recipe version`, as
+ * What the released nemar-process CPU image reports as `nemar-recipe version`, as
  * `test/fixtures/nemar-recipe-version.json` records it. The registry copies its recipe tuples, inputs and
  * checkpoints. The device is chosen at runtime and is outside the recipe tuple.
  */
@@ -255,8 +255,8 @@ const IMAGE_VERSION = JSON.parse(
 /**
  * The recipe versions the pinned image still prints while the registry has moved past them, or null when the
  * registry and the image agree. During a version transition, the fixture may record a retired recipe version
- * and its checkpoint map. Refresh the fixture from the released image's output and clear the allowance when
- * that image reports the registry's versions.
+ * and its checkpoint map. Refresh the fixture from the released CPU image's output and clear the allowance
+ * when that image reports the registry's versions.
  */
 const IMAGE_BEHIND_REGISTRY = null as Readonly<Record<string, string>> | null;
 
@@ -1213,10 +1213,12 @@ describe("a retired recipe version keeps its checkpoint map (nemar-cli #2864)", 
     });
   }
 
-  test("1.0.0-b6 is the current version of both, and only the floor's map changed with it (MUTATION: signal in nemar-ica's map)", () => {
+  test("both recipes are at 1.0.0-b7 and retain their 1.0.0-b6 maps (MUTATION: drop either retired b6 map)", () => {
     const floor = findRecipe("nemar-floor") as (typeof COMPUTE_RECIPES)[number];
     const ica = findRecipe("nemar-ica") as (typeof COMPUTE_RECIPES)[number];
-    expect([floor.version, ica.version]).toEqual(["1.0.0-b6", "1.0.0-b6"]);
+    expect([floor.version, ica.version]).toEqual(["1.0.0-b7", "1.0.0-b7"]);
+    expect(recipeCheckpointMap("nemar-floor", "1.0.0-b6")).toEqual(floor.checkpoints);
+    expect(recipeCheckpointMap("nemar-ica", "1.0.0-b6")).toEqual(ica.checkpoints);
     expect(recipeCheckpointMap("nemar-floor", "1.0.0-b5")).not.toEqual(floor.checkpoints);
     expect(recipeCheckpointMap("nemar-ica", "1.0.0-b5")).toEqual(ica.checkpoints);
     // a b5 floor recording that failed in qc counts where it did before the move, and b6 counts signal after it
@@ -1282,9 +1284,9 @@ describe("derivative signals (ADR 0176; card SIG1c)", () => {
     }
   });
 
-  test("nemar-floor 1.0.0-b6 declares signals, and a recipe declares them exactly when its map counts a Zarr-only step (MUTATION: drop the floor's signals)", () => {
+  test("the current nemar-floor declares signals, and a recipe declares them exactly when its map counts a Zarr-only step (MUTATION: drop the floor's signals)", () => {
     const floor = findRecipe("nemar-floor") as NonNullable<ReturnType<typeof findRecipe>>;
-    expect([floor.version, floor.signals]).toEqual(["1.0.0-b6", true]);
+    expect(floor.signals).toBe(true);
     const zarrOnly: readonly string[] = RECIPE_ZARR_STEPS;
     for (const recipe of COMPUTE_RECIPES) {
       const counts = recipe.checkpoints.some((c) => c.steps.some((s) => zarrOnly.includes(s)));

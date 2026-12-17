@@ -185,6 +185,11 @@ const RAISING_ONLY: Readonly<Record<string, number>> = {
 
 /** `UPDATE datasets SET ${...}`: a column list interpolated from elsewhere, read and judged by hand. */
 const DYNAMIC: Readonly<Record<string, { count: number; reason: string }>> = {
+  "routes/datasets/upload.ts": {
+    count: 2,
+    reason:
+      "the resume and PUT updates interpolate `ATTESTATION_SET_SQL`, which only sets attestation",
+  },
   "services/anonymity.ts": {
     count: 1,
     reason:
@@ -199,6 +204,16 @@ const DYNAMIC: Readonly<Record<string, { count: number; reason: string }>> = {
     count: 1,
     reason:
       "the fidelity sweep's verdict stamp: the interpolation is its logic version, a value inside `sweep_stamps`",
+  },
+  "services/zarr-stale-conversion-sweep.ts": {
+    count: 2,
+    reason:
+      "both stale-conversion updates interpolate Zarr failure columns and values inside `sweep_stamps`, never visibility",
+  },
+  "routes/callbacks/zarr-ready.ts": {
+    count: 2,
+    reason:
+      "the ready and failed callbacks interpolate only the value assigned to `sweep_stamps`, never visibility",
   },
 };
 

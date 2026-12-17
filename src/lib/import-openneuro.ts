@@ -108,6 +108,7 @@ import {
   httpUpstreamReader,
   prepareImportedTreeForCopy,
 } from "./import-scrub.js";
+import { keySetDigest } from "./key-set-digest.js";
 import { fetchOpenNeuroLatestTag } from "./openneuro.js";
 import {
   type ImportManifest,
@@ -1883,15 +1884,14 @@ async function prepareImportSteps(
     const s3Spinner = ora("Setting up NEMAR S3 remote...").start();
     // CI's exported keys, or else the aws CLI's login session, refreshed as it nears expiry (#3069).
     s3Creds = importS3CredentialSource();
-    // #1320: an annex-uuid at the prefix that the git-annex branch (merged in Step 4b) does not
-    // record as nemar-s3 makes initremote/enableremote fail on this attempt and on every retry.
-    // Refused here, before the remote is touched, naming both uuids and the recovery that fits.
+    // See “An orphaned annex-uuid marker is adopted, never deleted”.
     const preflight = annexUuidPreflightAction(
       await preflightBucketAnnexUuid(datasetPath, {
         bucket: S3_BUCKET,
         prefix: `${nemarId}/objects`,
         region: S3_REGION,
         originAnnex: originAnnex.state,
+        adoptWhenNothingPushed: true,
         env: await s3EnvNow(s3Creds),
       }),
     );
@@ -1901,12 +1901,19 @@ async function prepareImportSteps(
     }
     if ("warn" in preflight)
       prepareDiagnostic(options.local, "annex-uuid-preflight-warning", preflight.warn);
+    const adoptUuid = "adopt" in preflight ? preflight.adopt : undefined;
+    if (adoptUuid) {
+      console.log(
+        `Adopting the bucket's existing nemar-s3 uuid ${adoptUuid}: an earlier attempt configured it and pushed nothing`,
+      );
+    }
     const nemarS3 = nemarS3RemoteConfig(nemarId, options.s3TestEndpoint);
     const s3Result = await configureS3Remote(
       datasetPath,
       nemarS3,
       await resolveS3CredentialSource(s3Creds),
       (detail) => prepareDiagnostic(options.local, "annex-remote-setup-warning", detail),
+      { adoptUuid },
     );
     if (!s3Result.success) {
       s3Spinner.stop();
@@ -1922,6 +1929,13 @@ async function prepareImportSteps(
       throw new PrepareStopped("git-annex-failed", vouched.error);
     }
     const uuid = await getRemoteUuid(datasetPath, "nemar-s3");
+    if (adoptUuid && uuid !== adoptUuid) {
+      s3Spinner.stop();
+      throw new PrepareStopped(
+        "git-annex-failed",
+        `Expected adopted nemar-s3 uuid ${adoptUuid}; git-annex reports ${uuid ?? "none"}.`,
+      );
+    }
     if (!uuid) {
       s3Spinner.stop();
       throw new PrepareStopped("annex-uuid-unavailable");
@@ -2393,6 +2407,12 @@ async function reportScrubUnchecked(
   unchecked: ReadonlyArray<ScrubUncheckedRecording>,
   local: boolean,
 ): Promise<void> {
+  const keys = new Set<string>();
+  let unkeyed = 0;
+  for (const { key } of unchecked) {
+    if (key === null) unkeyed++;
+    else keys.add(key);
+  }
   const body = {
     dataset_id: nemarId,
     source: "openneuro",
@@ -2401,6 +2421,9 @@ async function reportScrubUnchecked(
     status: "preparing",
     scrub_unchecked: unchecked.slice(0, SCRUB_UNCHECKED_LIMIT),
     scrub_unchecked_total: unchecked.length,
+    ...(unkeyed === 0 && keys.size > 0
+      ? { scrub_unchecked_keys: keys.size, scrub_unchecked_digest: keySetDigest(keys) }
+      : {}),
   };
   const invalid = validateScrubUnchecked(body);
   if (invalid) throw new ImportScrubRefused("scrub-unverified", invalid);
@@ -2428,6 +2451,11 @@ async function reportScrubUnchecked(
         console.log(
           `${unchecked.length} recording(s) were imported unchecked; administrators: nemar admin import status ${nemarId}`,
         );
+        if (unkeyed > 0) {
+          console.log(
+            `${unkeyed} unchecked recording(s) have no annex key; the server will not acknowledge this mirror by itself.`,
+          );
+        }
         if (local) {
           for (const { path, key, word } of unchecked)
             console.error(`${path}  ${key ?? "-"}  ${word}`);
