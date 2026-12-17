@@ -27,7 +27,7 @@ Until the owner promotes a release, every run uses the frozen `1.0.0-b7` values 
   `promote`, `rollback`, `clear`, `candidate` and `revoke` are the owner's, as is admitting a version 0 print; `show`, `list` and `canary` are open to administrators.
   Every policy write is a compare-and-swap on the newest version, and `rollback` restores the newest earlier different pointer.
 - The pipeline manifest version 1 contract (schema, conformance vectors and attestation predicate) is published in `shared/contract`, mirrored from nemar-process (#3229).
-  A version 1 admission records the SIF digest, and a promote refuses release-class changes and asks `--accept` for owner-class ones.
+  A version 1 admission records the Singularity Image Format (SIF) digest, and a promote refuses release-class changes and asks `--accept` for owner-class ones.
 - Dispatch, a waiting runner job's rebuild, progress, derivative keying, stamp sync and result limits read the release of the job's recorded image digest through the policy history (#3232, #3238, #3246).
   A bound digest whose object is missing, unreadable or altered is refused as `release_unavailable`, and a tuple-mismatch hold stands only while its image is promoted.
   A missing or unverified runner image (`image_missing`, `image_unverified`) no longer costs a dataset a cooldown or an attempt.
@@ -41,7 +41,7 @@ Until the owner promotes a release, every run uses the frozen `1.0.0-b7` values 
   The dry run shows each scope's count per recipe and input, the eligible queue and the daily dispatcher honor the scope, and an eligible run is refused as `recompute_none` while the scope is `none`.
 - A first-party recipe that the promoted release names and nemar-cli does not is admitted by the owner's promote with `--accept` (#3246, ADR 0192).
   An administrator runs it on one named dataset or from the eligible queue, never the daily dispatcher; it takes the floor's CPU grant, and its products stay private.
-  A rollback to a release that lacks such a recipe answers `recipe_not_in_release`, and the policy reader accepts and discards the next release's `pipelines.providers` and unknown `pipelines.release` members.
+  After a rollback to a release that lacks such a recipe, a run of it is refused as `recipe_not_in_release`, and the policy reader accepts and discards the next release's `pipelines.providers` and unknown `pipelines.release` members.
 - `PUT /admin/compute/policy` (`nemar admin compute policy set`) carries the release pointer, the canary settings and the revoked digests unchanged and refuses any change to them with `release_pointer_changed`: only the release commands move them (#3241).
 - A failed job's terminal exits come from the version 1 manifest of its bound release for the recipe and version it ran; a job with no matching version 1 recipe keeps its compiled exits (#3258, ADR 0193).
 
@@ -64,7 +64,8 @@ Until the owner promotes a release, every run uses the frozen `1.0.0-b7` values 
 
 - Commits that the central workflows and the Worker write to dataset repositories no longer carry `[skip ci]`, so the BIDS and version checks report on them (#3234, refs #3228, ADR 0182 amended).
   Writers compare content before committing, and the enrichment webhook listens only for changes to its inputs.
-  The workflow half, nemarDatasets/.github#189, is merged, and the legacy per-repository `llm-enrichment.yml` has been stripped from the dataset repositories (a code search on 2026-12-17 finds it only in the `xx099903` exemplar).
+  On 2026-12-17 the owner's fleet strip removed the legacy per-repository `.github/workflows/llm-enrichment.yml` from 102 dataset repositories, and the workflow half, nemarDatasets/.github#189, merged after it.
+  The `xx099903` exemplar still holds the file, pending an owner decision.
 
 **Deploy note.**
 
@@ -79,11 +80,11 @@ Admitted release objects and policy versions are permanent.
 
 **Owner and operator steps after the release.**
 
-- The first production promotion is an identity promote of a `1.0.0-b7` image: v0.1.16 once the workflow admits it, or the current v0.1.15 pin admitted from its print with `release admit`.
+- For every release, place its SIF as `$NEMAR_SIF_ROOT/<64 hex>.sif` on every runner host and confirm that the runner doctor shows its signature before a canary or a promote (ADR 0190); runners do not pull it themselves yet (#3261).
+- The first production promotion is an identity promote of a `1.0.0-b7` image: v0.1.16 once the admission workflow admits it (its SIFs are already on every runner host), or the current v0.1.15 pin (SIFs also placed), admitted from its print with `release admit`.
   Read `release show` and the promote dry run, confirm both name the same `1.0.0-b7` tuple, then apply `nemar admin compute release promote <cuda-digest> --recompute all --accept --apply`, so the queue keeps 0.10.77's eligibility rules.
   Never promote the v0.1.12 image, which prints `1.0.0-b6`.
   Staging likewise, until the admission workflow promotes there from `main`.
-- For every release, place its SIF as `$NEMAR_SIF_ROOT/<64 hex>.sif` on every runner host and confirm that the runner doctor shows its signature before a canary or a promote (owner step O7); runners do not pull it themselves yet (#3261).
 
 **Decisions.**
 
