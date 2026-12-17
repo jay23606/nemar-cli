@@ -59,10 +59,16 @@ test("admission serializes runs for the same version without cancelling them", (
   });
 });
 
-test("the verification job installs cosign 3.1.4 with installer v4", () => {
+test("the verification job installs cosign 3.1.4 with installer v4.1.3, pinned by commit", () => {
+  // The installer has no floating v4 tag, so `@v4` cannot be resolved by GitHub Actions.
   expect(
     jobs.verify?.steps.filter(({ uses }) => uses?.startsWith("sigstore/cosign-installer@")),
-  ).toEqual([{ uses: "sigstore/cosign-installer@v4", with: { "cosign-release": "v3.1.4" } }]);
+  ).toEqual([
+    {
+      uses: "sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532",
+      with: { "cosign-release": "v3.1.4" },
+    },
+  ]);
 });
 
 test("the verifier uses nemar-cli's pinned identity, issuer and workflow repository", () => {
