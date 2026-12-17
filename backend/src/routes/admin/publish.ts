@@ -517,6 +517,12 @@ export function registerPublishRoutes(admin: AdminRouter): void {
    *                         recorded under anybody (the sandbox is refused, never recorded)
    *   409 request_changed   the request was denied, blocked or withdrawn while the approval was checked:
    *                         nothing ran, and the request is read again
+   *   409 bucket_policy_full  the read-only S3 policy size preflight (or `s3_public_read` itself)
+   *                         projected a candidate bucket policy over AWS's 20,480-byte cap (#3187,
+   *                         ADR 0145). Non-retryable: nothing was written, the request did not enter
+   *                         `approving` (when caught by preflight), and admins were alerted. Body is
+   *                         `{ error: <sentence>, code: "bucket_policy_full", projected_bytes,
+   *                         current_bytes?, max_bytes }`.
    *   409 approval_closed_during_run  the request was closed (denied, blocked again or filed
    *                         again) while the run ran, or when a resumed run whose steps are all
    *                         done found a request that is not `approving`: the steps HAVE run, the
@@ -584,10 +590,10 @@ export function registerPublishRoutes(admin: AdminRouter): void {
    * is the contract for every executor, a terminal included: it also takes the review's override
    * in its body, and answers 403 origin_not_allowed for an override sent with a cookie, and the
    * 409s `request_blocked`, `request_changed`, `approval_closed_during_run`,
-   * `dispatch_superseded`, `dispatch_expired`, `decision_with_dispatch_token` and
-   * `publication_review_not_clear`, besides the identifier screen's own (see its docblock). The
-   * executor sends no override: its run rides on the clicker's, recorded here before the
-   * dispatch. The token is never logged, audited, listed or answered.
+   * `dispatch_superseded`, `dispatch_expired`, `decision_with_dispatch_token`,
+   * `publication_review_not_clear` and `bucket_policy_full`, besides the identifier screen's own
+   * (see its docblock). The executor sends no override: its run rides on the clicker's,
+   * recorded here before the dispatch. The token is never logged, audited, listed or answered.
    *
    * A cookie request must come from a NEMAR origin and a bearer key is not asked: the admin
    * router's `cookieOriginGuard` decides that for every write, before this handler runs.

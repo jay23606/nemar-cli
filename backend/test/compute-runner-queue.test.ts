@@ -1643,7 +1643,9 @@ describe("the recipe of a runner job is the recipe's", () => {
 /**
  * `nemar-ica` over the Zarr serving copy on a runner (portable compute card Q1z): its job is the GPU pool's, so a
  * runner of that pool with a GPU claims it and one registered there with none does not. The image is the CUDA one,
- * the one `COMPUTE_RUNTIME_IMAGE` pins for every recipe (`test/fixtures/nemar-recipe-version.json`).
+ * the single image `COMPUTE_RUNTIME_IMAGE` pins for every recipe; here it is `CUDA_REF` (nemar-process v0.1.12's CUDA
+ * image, a test value, not the deployed pin). The `test/fixtures/nemar-recipe-version*.json` files record CPU images'
+ * prints, not this image.
  */
 describe("nemar-ica's Zarr job is claimed by a runner with a GPU in its pool", () => {
   /** An administrator's runner dispatch of nemar-ica over a fresh dataset's serving copy, and its job id. */

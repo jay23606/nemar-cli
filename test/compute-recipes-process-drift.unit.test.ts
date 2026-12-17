@@ -275,3 +275,91 @@ describe("the floor's memory rule matches nemar-process's width rule (ADR 0163)"
     },
   );
 });
+
+describe("Zarr source deltas match nemar-process", () => {
+  const dir = process.env.NEMAR_PROCESS_DIR;
+  const required = process.env.NEMAR_REQUIRE_PROCESS_RECIPES === "1";
+  const path = dir ? join(dir, ZARR_INPUT) : null;
+
+  test("an empty Zarr path tuple compares as an empty list", () => {
+    expect(pathLiterals("", true)).toEqual(pathLiterals(""));
+    expect(pathLiterals("\n  # No neutral paths\n", true)).toEqual([]);
+    expect(pathLiterals(undefined, true)).toBeNull();
+  });
+
+  test("Zarr path literals preserve quoted hashes and ignore Python comments", () => {
+    expect(pathLiterals(`"root#one/", # "ignored/"\n'root#two/',`, true)).toEqual([
+      "root#one/",
+      "root#two/",
+    ]);
+  });
+
+  // These allow-lists identify changes that leave the Zarr input's signal and events intact,
+  // so the Worker and recipe can use a serving index built after the dataset tag.
+  test.skipIf(!required && (path === null || !existsSync(path)))(
+    "the Worker and recipe agree on Zarr delta paths and the Worker stays within the recipe's limit",
+    () => {
+      if (path === null) throw new Error("NEMAR_PROCESS_DIR must name a nemar-process checkout");
+      const source = readFileSync(path, "utf8");
+      // Read the exported literals without pulling the Worker's bindings into the root typecheck.
+      const worker = readFileSync(
+        join(import.meta.dir, "../backend/src/services/zarr-source-check.ts"),
+        "utf8",
+      );
+      const declarations = [
+        ["DELTA_ROOTS", /^DELTA_ROOTS[ \t]*=[ \t]*\(([^)]*)\)/m],
+        ["NEUTRAL_ROOTS", /^NEUTRAL_ROOTS[ \t]*=[ \t]*\(([^)]*)\)/m],
+        ["NEUTRAL_ROOT_FILES", /^NEUTRAL_ROOT_FILES[ \t]*=[ \t]*frozenset\(\s*\{([^}]*)\}\s*\)/m],
+      ] as const;
+      for (const [name, pythonLiteral] of declarations) {
+        const tsLiteral = new RegExp(
+          `^export const ZARR_SOURCE_${name}\\s*=\\s*\\[([^\\]]*)\\]\\s+as const;`,
+          "m",
+        );
+        const pythonPaths = pathLiterals(pythonLiteral.exec(source)?.[1], true);
+        expect(pythonPaths, `zarr_input.${name} is declared`).not.toBeNull();
+        expect(pathLiterals(tsLiteral.exec(worker)?.[1]), `ZARR_SOURCE_${name}`).toEqual(
+          pythonPaths,
+        );
+      }
+
+      // The recipe checks the basename. The Worker also checks that the edit preserves checkout
+      // bytes, as required by “A serving index ahead of its tag by NEMAR’s own metadata is staged, as the tag’s”.
+      const workerPathPredicate =
+        /^export function isNemarOwnedMetadataPath\([^\n]+\n([\s\S]*?)^}/m.exec(worker)?.[1];
+      const workerBasename = /parts\.at\(-1\) === ("[^"\n]+")/.exec(workerPathPredicate ?? "")?.[1];
+      expect(workerBasename, "Worker delta path basename comparison").toBeDefined();
+      expect(workerBasename ?? null, "zarr_input.GITATTRIBUTES").toBe(
+        assignmentOf(source, "GITATTRIBUTES"),
+      );
+      expect(functionBodyOf(source, "delta_path")).toContain(
+        'text.rsplit("/", 1)[-1] == GITATTRIBUTES',
+      );
+
+      const workerLimit = /^export const ZARR_SOURCE_MAX_DELTA_PATHS\s*=\s*(\d+);$/m.exec(
+        worker,
+      )?.[1];
+      const recipeLimit = assignmentOf(source, "MAX_DELTA_PATHS");
+      expect(workerLimit, "ZARR_SOURCE_MAX_DELTA_PATHS").toBeDefined();
+      expect(recipeLimit, "zarr_input.MAX_DELTA_PATHS").toMatch(/^\d+$/);
+      expect(Number(workerLimit), "Worker delta path limit").toBeLessThanOrEqual(
+        Number(recipeLimit),
+      );
+    },
+  );
+});
+
+/** Read a comma-separated list of quoted paths. Fail if an entry is an expression. */
+function pathLiterals(body: string | undefined, python = false): string[] | null {
+  if (body === undefined) return null;
+  const contents = python ? body.replace(/("[^"\n]*"|'[^'\n]*')|#[^\n]*/g, "$1") : body;
+  if (contents.trim() === "") return [];
+  const entries = contents.trim().replace(/,$/, "").split(",");
+  return entries
+    .map((entry) => {
+      const quoted = /^(?:"([^"\n]+)"|'([^'\n]+)')$/.exec(entry.trim());
+      if (quoted === null) throw new Error(`Expected a quoted path, got ${entry.trim()}`);
+      return (quoted[1] ?? quoted[2]) as string;
+    })
+    .sort();
+}
