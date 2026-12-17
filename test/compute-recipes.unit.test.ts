@@ -244,15 +244,16 @@ describe("the registry", () => {
 
 type ImagePrint = { provenance: string; image: string; version: unknown };
 
-/** The recorded image print, retained as a version 0 manifest fixture. */
+/** The v0.1.12 CPU image's print, frozen as a version 0 manifest fixture; never regenerated. */
 const IMAGE_VERSION = JSON.parse(
   readFileSync(join(import.meta.dir, "fixtures", "nemar-recipe-version.json"), "utf8"),
 ) as ImagePrint;
 const V012_CPU_DIGEST = "8fd1328b6454dbb6d3d9fc334808a5f9617165c92c82db91a03bad6ba19217ef";
 
 /**
- * What the released nemar-process v0.1.14 CPU image reports as `nemar-recipe version`, the image
- * `COMPUTE_RUNTIME_IMAGE` is repinned to. The frozen table's current tuples are copied from it.
+ * What the signed nemar-process v0.1.14 CPU image (digest a83873071da1...) printed as `nemar-recipe version`
+ * (#3235). Its tuples are the frozen table's current b7 entries. It is not the image `COMPUTE_RUNTIME_IMAGE` pins:
+ * that is one CUDA image for every recipe.
  */
 const RELEASED_IMAGE_VERSION = JSON.parse(
   readFileSync(join(import.meta.dir, "fixtures", "nemar-recipe-version-v0.1.14.json"), "utf8"),
@@ -633,7 +634,7 @@ describe("the frozen release values match the image prints", () => {
   test("the released v0.1.14 image prints the frozen table's current versions, engine, inputs and checkpoint maps (MUTATION: one printed version one step off)", () => {
     expect(RELEASED_IMAGE_VERSION.provenance).toContain("from the v0.1.14 SIF verbatim");
     expect(RELEASED_IMAGE_VERSION.image).toMatch(new RegExp(`@sha256:${V014_CPU_DIGEST}$`));
-    // The image is not behind the registry: every frozen recipe's current version is the printed one.
+    // Every frozen recipe's current version is b7, the version this image prints (checked below).
     for (const release of frozenRecipes)
       expect([release.name, release.version]).toEqual([release.name, "1.0.0-b7"]);
     expectFrozenManifest(JSON.stringify(RELEASED_IMAGE_VERSION.version), "1.0.0-b7");
