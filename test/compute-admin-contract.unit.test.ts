@@ -864,10 +864,12 @@ describe("compute-admin: the words and constants", () => {
         release[word].status,
       ]);
     }
-    // A run word that is a release word, or that is named like one, is in the run list: a word added to
-    // the run's statuses and not to the release table (or the other way round) fails here.
+    // A run word that is in the release table, or that is named like a release word (`release_*` or
+    // `*_release`), is in the run list: a word named like one and added to the run's statuses but not to
+    // the release table fails here. A release word named otherwise (`recompute_none`) is caught only by
+    // being in the release table, which is where a new one is declared.
     for (const word of Object.keys(admin.COMPUTE_PIPELINE_ONLY_REFUSAL_STATUS)) {
-      const isRelease = words.includes(word) || /^release_|_release$|_in_release$/.test(word);
+      const isRelease = words.includes(word) || /^release_|_release$/.test(word);
       expect([word, isRelease && admin.isPipelineReleaseRefusal(word)]).toEqual([word, isRelease]);
       expect([
         word,
