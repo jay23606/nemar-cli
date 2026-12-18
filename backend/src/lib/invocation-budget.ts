@@ -58,7 +58,8 @@
  *   back-channel logout retry               unstated
  *
  * Sum of the stated bounds (computed, not measured): 20 + 181 + 800 + 100 = 1,101, against
- * D1_QUERIES_PER_INVOCATION (1,000), with 13 of the 17 jobs unstated. The 800 is a subrequest figure and so
+ * D1_QUERIES_PER_INVOCATION (1,000), with 13 of the 17 jobs unstated. The 800 is a subrequest figure (the
+ * compute advance's own estimate, not D1_TICK_STATEMENT_THRESHOLD's 800 statements) and so
  * an upper bound on that job's D1 share, not its D1 count, and statements sent in one batch count as one
  * query. So the sum says only that the stated bounds do not, on their own, show the tick inside the D1
  * allowance (#2776). The observer's settle pass runs in the observer POST and on the daily tick through the
@@ -98,6 +99,60 @@
  * requests: about 170 to 230 GitHub subrequests, or about 230 to 370 subrequests including its D1 queries.
  * Together with `sweepHeldImports`'s ~1,250 subrequests (`services/compute-derivatives.ts`), the invocation
  * spends about 1,620 subrequests against SUBREQUESTS_PER_INVOCATION (10,000).
+ *
+ * THE DAILY TICK (`0 3 * * *`). Every job of the daily section of `scheduled()` is handed to
+ * `ctx.waitUntil` in one invocation, so they all share its allowances. Measured in production before
+ * 0.10.79 (`scheduled_tick_runs`, the daily ticks of 2026-12-10 to 2026-12-13 that finished): 465 to 740
+ * D1 calls a tick and 1,012 to 1,692 D1 statements. The allowance is counted in calls, because
+ * D1_QUERIES_PER_INVOCATION counts a batch as one query however many statements it holds. The 800 in
+ * `services/heartbeat-check.ts` (D1_TICK_STATEMENT_THRESHOLD) is an alert on statements, not an
+ * allowance, and not the compute advance's 800 subrequests on the 30-minute tick above.
+ * Those ticks still ran the availability report sweep, which has had its own invocation since #3300 (below).
+ * The jobs that state a D1 bound of their own:
+ *
+ *   job                                    stated D1 bound, and where it comes from
+ *   daily pipeline dispatch                about 373 to 423 on the linked paths and 673 at the high end
+ *                                          (computed, `services/compute-pipeline-dispatch.ts`), plus about
+ *                                          80 statements for its extra tries
+ *   observer settle pass (tenant sweep,    a 300-query share (stated)
+ *   "week" mode)
+ *   untagged-merge sweep                   at most 80 with `PR_MERGE_TAG_SWEEP_DISPATCH_ENABLED` off, about 90
+ *   (`sweepUntaggedMerges`)                with it on and 125 at the theoretical worst (computed,
+ *                                          `services/pr-merge-tag-sweep.ts`); about 300 subrequests at worst
+ *   collaborator reconcile                 105 for a run with up to 90 people and 108 at most (computed,
+ *                                          `services/collaborator-reconcile.ts`)
+ *   GitHub removals owed                   105: one select, two writes for each of 50 records and four bulk
+ *                                          statements (computed, `services/github-removals-owed.ts`)
+ *
+ * Sum of the stated worst cases (computed, not measured): 673 + 300 + 125 + 108 + 105 = 1,311, before
+ * the extra tries, against D1_QUERIES_PER_INVOCATION (1,000). As on the
+ * 30-minute tick, the stated bounds do not show the daily tick inside the D1 allowance; the measured
+ * 740 calls is the evidence that it has fitted, and the untagged-merge sweep's share is new to it.
+ *
+ * THE RUNNER FEED'S OWN INVOCATION. `runComputeRunnerFeedCron` (`services/compute-pipeline-runner-queue.ts`,
+ * ADR 0121) runs on RUNNER_FEED_CRON (`10,40 * * * *`), production only, in a branch of `scheduled()` that
+ * returns before any other job starts, and reads nothing unless `COMPUTE_RUNNER_FEED_ENABLED`,
+ * `COMPUTE_ENABLED` and `COMPUTE_RUNNERS_ENABLED` are all exactly "1". Its COST block, computed from call
+ * sites before transport retries: one stamp-list read and 50 open stamps at up to 9 calls each; progress
+ * reconciliation up to 52 D1 queries and 90 subrequests; 4 ledger statements; per recipe, up to 6 D1
+ * queries and 8 subrequests of release, policy, account, tuple and room checks; 20 D1 reads per candidate
+ * page; at most 10 dispatches and 16 candidates, at 24 D1 queries and 26 subrequests each before source
+ * checks, which add one serving-index read and up to 30 GitHub calls a candidate. That totals 937 D1 queries and 1,505 subrequests.
+ * The 937 of D1_QUERIES_PER_INVOCATION (1,000) is for ONE automatic runner recipe, the current one: every
+ * further recipe adds its own checks and candidate pages, so making a second recipe automatic on the
+ * runners needs its own budget decision first.
+ *
+ * THE AVAILABILITY SWEEP'S OWN INVOCATION. `runAvailabilityReportSweepCron`
+ * (`services/availability-report.ts`) runs on AVAILABILITY_REPORT_SWEEP_CRON (`50 3 * * *`), production
+ * only, in a branch of `scheduled()` that returns before the daily section: it left the daily tick when
+ * that invocation died of `exceededMemory` (#3300). Its stated bounds are of work and memory, not D1:
+ * at most AVAILABILITY_REPORT_SWEEP_MAX = 30 candidates (about 90 GitHub requests, 30 of them writes);
+ * a version manifest over SCHEDULED_MANIFEST_MAX_BYTES (12 MiB) is refused unread as
+ * `manifest_too_large`, and a report over AVAILABILITY_REPORT_MAX_BYTES (4 MiB) is refused unwritten as
+ * `report_too_large`, which held one dataset's worst case to 104.9 MB of committed heap (measured locally
+ * in workerd) under the isolate's 128 MB; every manifest read and list page has a 30 s timeout
+ * (SCHEDULED_VERSION_READ_TIMEOUT_MS). After its candidates it runs one summary backfill pass, at most
+ * AVAILABILITY_SUMMARY_PASS_D1_MAX (101) D1 queries. The candidates' own D1 statements are unstated.
  *
  * The table counts each statement once. The D1 guard (`lib/d1-guard.ts`) retries a read refused by a
  * transient condition, and every retry is one more D1 query against D1_QUERIES_PER_INVOCATION: a
