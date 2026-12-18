@@ -9,8 +9,9 @@
  * audit-log INSERTs routed through auditLogStatement().
  */
 
-import { zValidator } from "@hono/zod-validator";
 import { z } from "zod";
+import { toVersionTag } from "../../../../shared/contract/version.js";
+import { zValidator } from "../../middleware/validator";
 
 import { cliUpdateCommand } from "../../../../shared/cli-update.js";
 import { auditLogStatement } from "../../db/audit-log";
@@ -1234,7 +1235,7 @@ export function registerDatasetLifecycleRoutes(admin: AdminRouter): void {
       await uploadManifest(
         getS3Config(c.env),
         datasetId,
-        version,
+        toVersionTag(version),
         JSON.stringify(manifest, null, 2),
       );
 

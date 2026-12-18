@@ -533,7 +533,7 @@ export const ComputeStatusResponseSchema = z
      * `policy_unreadable` (1 when the stored owner policy cannot be read, which fails every hold, run and
      * limit closed; then `tenant` is absent).
      */
-    attention: z.record(z.unknown()).optional(),
+    attention: z.record(z.string(), z.unknown()).optional(),
     /**
      * NEMAR's tenant-wide ceiling on live jobs (issue #2121, phase P2): the owner's `ceiling`, the slots
      * `occupied` by NEMAR's own count (live jobs and the orphans not yet canceled), the count `by_class`
@@ -727,8 +727,8 @@ export const COMPUTE_PIPELINE_STATUS_PAGE_MAX = 200;
 export interface ComputePipelineRunRequest {
   recipe: string;
   /**
-   * Who runs the job: `tapis` (the default) or `runner` (ADR 0121). A recipe lists the executors it may
-   * be dispatched to, and a runner run names one dataset, not the queue.
+   * Who runs the job: `tapis` (the default) or `runner`. A recipe lists the executors it supports.
+   * A runner run names one dataset or uses `eligible` to take the runner queue over Zarr.
    */
   executor?: ComputeExecutor;
   /**
@@ -817,6 +817,10 @@ export const COMPUTE_PIPELINE_ONLY_REFUSAL_STATUS = {
   version_tag_absent: 409,
   /** The runners switch is off (portable compute): the status is the runner protocol's, declared once. */
   runners_disabled: RUNNER_REFUSAL_STATUS.runners_disabled,
+  /** Exhaustive stop words. The eligible queue reports these in a successful response as `stopped_by`. */
+  no_runner: 409,
+  live_cap: 409,
+  scan_budget: 409,
   daily_cap_reached: 409,
   create_failed: 502,
   run_failed: 500,
@@ -841,6 +845,14 @@ export const PIPELINE_RELEASE_REFUSAL_SENTENCES = Object.fromEntries(
 ) as {
   readonly [K in PipelineRunReleaseRefusal]: (typeof PIPELINE_RELEASE_REFUSALS)[K]["sentence"];
 };
+
+export const PIPELINE_RUNNER_STOP_SENTENCES = {
+  runners_disabled: "Runners are not switched on.",
+  no_runner: "No live runner is registered for this pool.",
+  live_cap: "The runner pool has reached its live cap.",
+  scan_budget:
+    "The run read its 50 serving indexes without filling the room; run it again, or repair the unsized indexes it skipped.",
+} as const;
 
 /**
  * The HTTP status of each word a pipeline run is refused with, declared once so no route picks its own.
@@ -915,7 +927,7 @@ export type ComputePipelineRunnerRoom = z.infer<typeof ComputePipelineRunnerRoom
  * a dry run has the estimate, the config a real run needs, what would be dispatched and what blocks the
  * rest. Every field of the other kind is optional, so one schema reads both, and the response is open.
  */
-export const ComputePipelineRunResponseSchema = z
+const ComputePipelineRunResponseBaseSchema = z
   .object({
     ok: z.boolean(),
     dry_run: z.boolean(),
@@ -923,14 +935,14 @@ export const ComputePipelineRunResponseSchema = z
     results: z.array(ComputePipelineResultSchema).optional(),
     dispatched: z.number().int().optional(),
     stopped_by: z.string().nullable().optional(),
-    /** For a run over the eligible datasets, live or dry: the room it had and what bounded it. */
-    room: ComputePipelineRoomSchema.optional(),
-    /** Who the run was for (`tapis` or `runner`); absent from an older Worker, which has only Tapis. */
-    executor: z.string().optional(),
     /** What the run read (`bids` or `zarr`); absent from a Worker from before inputs, whose runs all read `bids`. */
     input: z.string().optional(),
     recompute: PipelineRecomputeSchema.optional(),
-    /** For a runner run, live or dry: the room under the runners' live cap (there is no `room`). */
+    /** Runner queue candidates skipped because their serving index did not size every EEG store. */
+    unsized: z.number().int().nonnegative().optional(),
+    /** Runner queue skips by refusal word. */
+    skipped: z.record(z.string(), z.number().int().nonnegative()).optional(),
+    /** For a named runner dry run: the room under the runners' live cap. */
     runner_room: ComputePipelineRunnerRoomSchema.optional(),
     /** True when the run was made and the Worker could not write its audit row: nothing is lost but the row. */
     audit_pending: z.boolean().optional(),
@@ -974,9 +986,23 @@ export const ComputePipelineRunResponseSchema = z
       })
       .passthrough()
       .optional(),
-    blocked_by_term: z.record(z.unknown()).optional(),
+    blocked_by_term: z.record(z.string(), z.unknown()).optional(),
   })
   .passthrough();
+
+export const ComputePipelineRunResponseSchema = z.union([
+  ComputePipelineRunResponseBaseSchema.extend({
+    executor: z.literal("runner"),
+    /** The runner queue's free live slots and cap. */
+    room: ComputePipelineRunnerRoomSchema.optional(),
+  }),
+  ComputePipelineRunResponseBaseSchema.extend({
+    /** Older Workers only support Tapis and omit the executor. */
+    executor: z.literal("tapis").optional(),
+    /** The Tapis run's room and the limit that bounded it. */
+    room: ComputePipelineRoomSchema.optional(),
+  }),
+]);
 
 export type ComputePipelineRunResponse = z.infer<typeof ComputePipelineRunResponseSchema>;
 
@@ -1038,6 +1064,8 @@ export const COMPUTE_PIPELINE_GRID_STATUSES = [
   "stalled",
   "finished",
   "failed",
+  "interrupted",
+  "held",
 ] as const;
 
 /** The mark of a cell (`pipelineCellMark` in shared/compute-checkpoints.ts). */
@@ -1051,6 +1079,8 @@ export const COMPUTE_PIPELINE_CELL_MARKS = [
   "passed",
   "failed",
   "skipped",
+  "interrupted",
+  "held",
 ] as const;
 
 /** What reconciliation decided for a run that ended (migration 0156's words). */
@@ -1152,14 +1182,14 @@ export const ComputePipelineGridRowSchema = z
      * One cell per column, keyed by checkpoint; parse each with {@link ComputePipelineCellSchema}. Open
      * here so a key a newer Worker adds at this level never breaks the page.
      */
-    cells: z.record(z.object({}).passthrough()),
+    cells: z.record(z.string(), z.object({}).passthrough()),
   })
   .passthrough();
 
 export type ComputePipelineGridRow = z.infer<typeof ComputePipelineGridRowSchema>;
 
 /** Counts by grid status, every status present (zero when none); a number per word. */
-const byStatus = z.record(z.unknown());
+const byStatus = z.record(z.string(), z.unknown());
 
 /**
  * A recipe's coverage over the eligible datasets: `covered` is a succeeded run at the dataset's newest
@@ -1208,9 +1238,17 @@ export const ComputePipelineGridResponseSchema = z
 
 export type ComputePipelineGridResponse = z.infer<typeof ComputePipelineGridResponseSchema>;
 
-/** One day of the failure trend (UTC): failed runs that ended that day, out of all runs that ended. */
+/**
+ * One day of the failure trend (UTC). `value` counts failed runs excluding interruptions;
+ * `total` counts all ended runs. New Workers also return `interrupted` separately.
+ */
 export const ComputePipelineTrendPointSchema = z
-  .object({ at: z.string(), value: z.number().int(), total: z.number().int() })
+  .object({
+    at: z.string(),
+    value: z.number().int(),
+    total: z.number().int(),
+    interrupted: z.number().int().optional(),
+  })
   .passthrough();
 
 /** `GET /admin/compute/pipeline/coverage`: one card per recipe, each with its daily failure trend. */
@@ -1500,7 +1538,7 @@ export const ComputeAccountReportResponseSchema = z
       })
       .passthrough(),
     // Each value is an open object (`jobs`, `charged_milli`, `unsettled`, `open_hold_milli`): a word the Worker adds is kept.
-    by_pool: z.record(z.object({}).passthrough()),
+    by_pool: z.record(z.string(), z.object({}).passthrough()),
     /**
      * Runner jobs, kept APART from the service-unit totals above (ADR 0121: a runner-reported core-hour is
      * never added to an SU total): `totals` and `by_pool` count `accounting = 'su'` jobs only. `core_hours`
@@ -1584,7 +1622,7 @@ export const ComputeRunnersUsageResponseSchema = z
           revoked: z.boolean(),
           jobs: z.number().int(),
           // Fixed state word to count; open, so a state the Worker adds is kept as it came.
-          by_state: z.record(z.unknown()),
+          by_state: z.record(z.string(), z.unknown()),
           wall_seconds: z.number().int(),
           cpu_seconds: z.number().int(),
           core_hours: z.number(),
@@ -1681,7 +1719,7 @@ export const ComputeAccessReportsResponseSchema = z
         .passthrough(),
     ),
     // Fixed word to count; open, so a word the Worker adds is kept as it came.
-    failed_by_word: z.record(z.unknown()),
+    failed_by_word: z.record(z.string(), z.unknown()),
     next_after: z.string().nullable(),
   })
   .passthrough();

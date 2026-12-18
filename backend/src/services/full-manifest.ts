@@ -83,7 +83,7 @@ export type BuildResult =
  * write so far has been compressed, which is what the scan waits on between chunks.
  */
 class GzipSink {
-  private readonly writer: WritableStreamDefaultWriter<Uint8Array>;
+  private readonly writer: ReturnType<CompressionStream["writable"]["getWriter"]>;
   private readonly collected: Promise<Uint8Array[]>;
   private last: Promise<void> = Promise.resolve();
   private failure: unknown = null;
@@ -471,7 +471,7 @@ export async function ensureFullList(args: {
     fetched = await fetchManifestObject(
       s3,
       datasetId,
-      version,
+      toVersionTag(version),
       reusable !== null ? { ifNoneMatch: reusable } : undefined,
     );
   } catch (err) {

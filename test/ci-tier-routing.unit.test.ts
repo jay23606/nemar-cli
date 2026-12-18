@@ -34,7 +34,14 @@ const ROOT = new URL("..", import.meta.url).pathname;
 type Tier = "unit-pure" | "integration" | "process";
 
 interface Job {
-  steps?: { run?: string; uses?: string }[];
+  steps?: {
+    id?: string;
+    run?: string;
+    uses?: string;
+    with?: { filters?: string; repository?: string; ref?: string };
+  }[];
+  outputs?: Record<string, string>;
+  if?: string;
   strategy?: unknown;
 }
 
@@ -243,6 +250,20 @@ describe("the process tier is its own job and no unit-pure shard runs a process 
     expect(UNIT_PURE_LISTER).toContain("scripts/ci/process-files.sh");
     expect(UNIT_PURE_LISTER).toMatch(/grep -Fxq -- "\$f" <<<"\$process_files"; then continue/);
   });
+
+  test.each(["scripts/identifier-screen-ci*.ts", "scripts/identifier-fleet-*.ts"])(
+    "%s changes trigger the process tier",
+    (glob) => {
+      const changes = workflow.jobs.changes;
+      const filter = changes.steps?.find((step) => step.id === "filter");
+      const filters = parse(filter?.with?.filters ?? "") as Record<string, string[]>;
+      expect(filters.cli).toContain(glob);
+      expect(changes.outputs?.unit_pure_due).toContain("steps.filter.outputs.cli == 'true'");
+      expect(workflow.jobs["process-tier"].if).toBe(
+        "needs.changes.outputs.unit_pure_due == 'true'",
+      );
+    },
+  );
 
   test("the process-tier job runs the lister and refuses an empty list", () => {
     const scripts = scriptsOf("process-tier").join("\n");
@@ -487,12 +508,14 @@ describe("every scrub suite has a measured duration in test/scrub/timings.json",
   });
 });
 
-const processCheckoutRef = (
-  workflow.jobs as Record<string, { steps?: { name?: string; with?: { ref?: string } }[] }>
-)["unit-pure-shard"]?.steps?.find(
-  (step) => step.name === "Check out nemar-process's observation schema and fixtures",
-)?.with?.ref;
+test("the nemar-process checkout uses the pinned ref", () => {
+  const steps = workflow.jobs["unit-pure-shard"]?.steps;
+  const pinStepIndex = steps?.findIndex((step) => step.id === "nemar-process-pin") ?? -1;
+  const checkoutIndex =
+    steps?.findIndex((step) => step.with?.repository === "nemarOrg/nemar-process") ?? -1;
 
-test("the nemar-process checkout uses dev", () => {
-  expect(processCheckoutRef).toBe("dev");
+  expect(pinStepIndex).toBeGreaterThanOrEqual(0);
+  expect(checkoutIndex).toBeGreaterThan(pinStepIndex);
+  expect(steps?.[pinStepIndex]?.run).toContain("test/fixtures/nemar-process-pin.json");
+  expect(steps?.[checkoutIndex]?.with?.ref).toBe("${{ steps.nemar-process-pin.outputs.ref }}");
 });

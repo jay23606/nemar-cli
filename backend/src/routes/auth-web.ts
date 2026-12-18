@@ -44,7 +44,6 @@
  *     user_id count is unindexed, which is fine at auth_codes' size.
  */
 
-import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
 import { z } from "zod";
 import type { ComputeAccessState } from "../../../shared/compute-access-state.js";
@@ -52,7 +51,9 @@ import type { AccountKind, AccountStatus } from "../../../shared/contract/user.j
 import { auditLogStatement } from "../db/audit-log";
 import { flag } from "../db/flag";
 import { timingSafeEqual } from "../lib/constant-time";
+import { SQL_EXPIRES_IN_SECONDS } from "../lib/sql-time";
 import { resolveActingAccount } from "../middleware/auth";
+import { zValidator } from "../middleware/validator";
 import { webSessionMiddleware } from "../middleware/webSession";
 import {
   CODE_TTL_MINUTES,
@@ -362,7 +363,6 @@ authWebRoutes.post("/code/request", zValidator("json", emailSchema), async (c) =
 
     const code = generateAuthCode();
     const codeHash = await hashAuthCode(code, c.env);
-    const expiresAt = new Date(Date.now() + CODE_TTL_MINUTES * 60 * 1000).toISOString();
 
     // Atomic rate-limited INSERT. SELECT-then-INSERT had a race window
     // where two concurrent requests both passed the gate before either
@@ -373,7 +373,7 @@ authWebRoutes.post("/code/request", zValidator("json", emailSchema), async (c) =
     const insertResult = await db
       .prepare(
         `INSERT INTO auth_codes (email, code_hash, expires_at)
-         SELECT ?, ?, ?
+         SELECT ?, ?, ${SQL_EXPIRES_IN_SECONDS}
          WHERE (SELECT COUNT(*) FROM auth_codes
                  WHERE email = ?
                    AND created_at > datetime('now','-1 minute')) < ?
@@ -381,7 +381,7 @@ authWebRoutes.post("/code/request", zValidator("json", emailSchema), async (c) =
                  WHERE email = ?
                    AND created_at > datetime('now','-1 hour')) < ?`,
       )
-      .bind(email, codeHash, expiresAt, email, PER_MINUTE_LIMIT, email, PER_HOUR_LIMIT)
+      .bind(email, codeHash, CODE_TTL_MINUTES * 60, email, PER_MINUTE_LIMIT, email, PER_HOUR_LIMIT)
       .run();
     if ((insertResult.meta?.changes ?? 0) === 0) {
       return c.json({ error: "Too many requests. Try again later." }, 429);
@@ -1557,7 +1557,6 @@ authWebRoutes.post(
 
       const code = generateAuthCode();
       const codeHash = await hashAuthCode(code, c.env);
-      const expiresAt = new Date(Date.now() + CODE_TTL_MINUTES * 60 * 1000).toISOString();
 
       // Atomic rate-limited INSERT binding the code to THIS session's user:
       // only the account that asked for the change can redeem it, so a second
@@ -1568,7 +1567,7 @@ authWebRoutes.post(
         .bind(
           email,
           codeHash,
-          expiresAt,
+          CODE_TTL_MINUTES * 60,
           actor.id,
           EMAIL_CHANGE_PURPOSE,
           email,
