@@ -9,6 +9,8 @@
 import { createHash } from "node:crypto";
 import { AwsClient } from "aws4fetch";
 import { DERIVATIVE_FOLDER_RE } from "../../../shared/contract/derivatives.js";
+import { type VersionTag, toVersionTag } from "../../../shared/contract/version.js";
+import { readCappedText } from "../lib/capped-read.js";
 import { escapeXml, unescapeXml } from "../lib/escape.js";
 import type { Bindings } from "../types/bindings.js";
 import {
@@ -290,6 +292,8 @@ export async function generateDatasetUploadUrls(
 async function* listObjectPages(
   options: PresignedUrlOptions,
   prefix: string,
+  /** When set, each page's request and body read is aborted after this many ms (#3300). */
+  pageTimeoutMs?: number,
 ): AsyncGenerator<string> {
   const { bucket, region, endpointUrl } = options;
   const aws = createS3Client(options);
@@ -313,7 +317,11 @@ async function* listObjectPages(
     );
     const url = `${origin}/?${params.toString()}`;
     const response = await aws.sign(url, { method: "GET" });
-    const res = await fetch(response);
+    // One signal per page, for the request and its body read.
+    const res = await fetch(
+      response,
+      pageTimeoutMs === undefined ? undefined : { signal: AbortSignal.timeout(pageTimeoutMs) },
+    );
 
     if (!res.ok) {
       throw new Error(`Failed to list objects: HTTP ${res.status}`);
@@ -527,6 +535,43 @@ export async function listObjectSizes(
   return sizes;
 }
 
+/** {@link listObjectSizeTally}'s answer: the kept entries, and the count and bytes of every object. */
+export interface ObjectSizeTally {
+  /** The objects `keep` accepted, prefix stripped, with their S3-reported sizes. */
+  sizes: Map<string, number>;
+  /** Every object listed under the prefix, kept or not (the prefix placeholder excluded). */
+  count: number;
+  /** The summed size of every object listed under the prefix, kept or not. */
+  bytes: number;
+}
+
+/**
+ * The full paginated listing of `prefix`, like {@link listObjectSizes}, but holding in memory only
+ * the objects `keep` accepts (called with the prefix-stripped key) and a running count and byte total
+ * of all of them. A caller that looks up only known keys holds those keys, not the whole listing
+ * (#3300: a whole `<id>/objects/` listing of a large deposit, held as one Map, is tens of megabytes
+ * of a Worker invocation's 128 MB, and the daily tick shares that one invocation's memory).
+ */
+export async function listObjectSizeTally(
+  options: PresignedUrlOptions,
+  prefix: string,
+  keep: (key: string) => boolean,
+  /** When set, each page's request and body read is aborted after this many ms. */
+  pageTimeoutMs?: number,
+): Promise<ObjectSizeTally> {
+  const tally: ObjectSizeTally = { sizes: new Map(), count: 0, bytes: 0 };
+  for await (const xml of listObjectPages(options, prefix, pageTimeoutMs)) {
+    const page = new Map<string, number>();
+    mergeObjectSizesPage(xml, prefix, page);
+    for (const [key, size] of page) {
+      tally.count++;
+      tally.bytes += size;
+      if (keep(key)) tally.sizes.set(key, size);
+    }
+  }
+  return tally;
+}
+
 export interface BoundedS3ObjectList {
   /** Full object keys, with their exact S3-reported sizes. */
   sizes: Map<string, number>;
@@ -698,13 +743,12 @@ export function extractExtensions(paths: string[]): string[] {
 export async function uploadManifest(
   options: PresignedUrlOptions,
   datasetId: string,
-  version: string,
+  version: VersionTag,
   manifestJson: string,
 ): Promise<void> {
   const { bucket, region } = options;
   const aws = createS3Client(options);
-  const versionTag = version.startsWith("v") ? version : `v${version}`;
-  const key = `${datasetId}/version/${versionTag}.json`;
+  const key = versionArtifactKey(datasetId, version, "");
   const encodedKey = key.split("/").map(encodeURIComponent).join("/");
   const url = `https://${bucket}.s3.${region}.amazonaws.com/${encodedKey}`;
 
@@ -744,7 +788,24 @@ export async function getManifest(
   datasetId: string,
   version: string,
 ): Promise<string | null> {
-  const fetched = await fetchManifestObject(options, datasetId, version);
+  const fetched = await fetchManifestOrThrow(options, datasetId, version);
+  return fetched.kind === "found" ? fetched.response.text() : null;
+}
+
+/** {@link fetchManifestObject}, with `unavailable` thrown as {@link getManifest} throws it. */
+async function fetchManifestOrThrow(
+  options: PresignedUrlOptions,
+  datasetId: string,
+  version: string,
+  signal?: AbortSignal,
+): Promise<Exclude<ManifestObjectFetch, ManifestUnavailable>> {
+  const fetched = await fetchManifestObject(
+    options,
+    datasetId,
+    toVersionTag(version),
+    undefined,
+    signal,
+  );
   if (fetched.kind === "unavailable") {
     if (fetched.reason === "signed-fallback-refused") {
       throw new S3ReadError(
@@ -755,7 +816,59 @@ export async function getManifest(
     }
     throw new Error(`Failed to get manifest: ${fetched.reason}`);
   }
-  return fetched.kind === "found" ? fetched.response.text() : null;
+  return fetched;
+}
+
+/** {@link getManifestCapped}'s answer when the manifest is larger than the cap: it was not read. */
+export interface ManifestTooLarge {
+  tooLarge: true;
+  /** The manifest's size from `Content-Length`, or null when S3 sent none (the cap was hit reading). */
+  bytes: number | null;
+}
+
+/**
+ * The body length a response's headers state for the bytes `text()` will decode, or null when they
+ * state none that can be trusted: no `Content-Length`, one that is not all digits (an empty header
+ * included), or a `Content-Encoding` other than `identity`, whose `Content-Length` counts the
+ * encoded bytes, not the decoded body (#3300).
+ */
+export function declaredBodyLength(headers: Headers): number | null {
+  const encoding = headers.get("content-encoding")?.trim().toLowerCase();
+  if (encoding && encoding !== "identity") return null;
+  const length = headers.get("content-length")?.trim();
+  if (length === undefined || !/^\d+$/.test(length)) return null;
+  return Number(length);
+}
+
+/**
+ * {@link getManifest} with a byte ceiling (#3300): a manifest over `maxBytes` is never held whole.
+ * A trusted `Content-Length` ({@link declaredBodyLength}) over the cap refuses it before any of the
+ * body is read (S3 always sends one); otherwise the read stops at the cap ({@link readCappedText}).
+ * `signal` bounds the request and the body read. Same `null` for absence and the same throws as
+ * {@link getManifest}.
+ */
+export async function getManifestCapped(
+  options: PresignedUrlOptions,
+  datasetId: string,
+  version: string,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<string | ManifestTooLarge | null> {
+  const fetched = await fetchManifestOrThrow(options, datasetId, version, signal);
+  if (fetched.kind !== "found") return null;
+  const declared = declaredBodyLength(fetched.response.headers);
+  if (declared !== null) {
+    if (declared > maxBytes) {
+      await fetched.response.body?.cancel().catch(() => {});
+      return { tooLarge: true, bytes: declared };
+    }
+    // Within the cap by its declared length: read it as one string. readCappedText holds the
+    // chunks, a joined copy and the decoded string at once, which measured about 17 MB more at
+    // the cap in workerd than this.
+    return fetched.response.text();
+  }
+  const text = await readCappedText(fetched.response, maxBytes);
+  return text === null ? { tooLarge: true, bytes: null } : text;
 }
 
 /**
@@ -797,11 +910,13 @@ export type ManifestObjectFetch =
 export async function fetchManifestObject(
   options: PresignedUrlOptions,
   datasetId: string,
-  version: string,
+  version: VersionTag,
   conditional?: { ifNoneMatch: string },
+  /** Bounds both requests and the caller's body read (#3300). */
+  signal?: AbortSignal,
 ): Promise<ManifestObjectFetch> {
   const { bucket, region, endpointUrl } = options;
-  const versionTag = version.startsWith("v") ? version : `v${version}`;
+  const versionTag = toVersionTag(version);
   const key = `${datasetId}/version/${versionTag}.json`;
   const encodedKey = key.split("/").map(encodeURIComponent).join("/");
   const origin = (endpointUrl ?? `https://${bucket}.s3.${region}.amazonaws.com`).replace(
@@ -813,7 +928,7 @@ export async function fetchManifestObject(
     ? { "If-None-Match": conditional.ifNoneMatch }
     : undefined;
 
-  let response = await fetch(url, headers ? { headers } : undefined);
+  let response = await fetch(url, headers || signal ? { headers, signal } : undefined);
   if (response.status === 403) {
     // An unsigned request cannot establish whether the key exists.
     // Retry as the Worker, which can read private and pre-publish manifests.
@@ -823,7 +938,7 @@ export async function fetchManifestObject(
     try {
       const aws = createS3Client(options);
       const signed = await aws.sign(url, { method: "GET", headers });
-      response = await fetch(signed);
+      response = await fetch(signed, signal ? { signal } : undefined);
     } catch (err) {
       // The retry could not be made at all: nothing was learned about the
       // object, so this is not absence (#1507).
@@ -876,7 +991,7 @@ export async function headManifestObject(
   version: string,
 ): Promise<ManifestHead> {
   const { bucket, region, endpointUrl } = options;
-  const key = versionArtifactKey(datasetId, version, "");
+  const key = versionArtifactKey(datasetId, toVersionTag(version), "");
   const encodedKey = key.split("/").map(encodeURIComponent).join("/");
   const origin = (endpointUrl ?? `https://${bucket}.s3.${region}.amazonaws.com`).replace(
     /\/+$/,
@@ -912,10 +1027,10 @@ export async function headManifestObject(
  */
 export function versionArtifactKey(
   datasetId: string,
-  version: string,
+  version: VersionTag,
   suffix: "" | "-summary" | "-records",
 ): string {
-  const versionTag = version.startsWith("v") ? version : `v${version}`;
+  const versionTag = toVersionTag(version);
   return `${datasetId}/version/${versionTag}${suffix}.json`;
 }
 
@@ -959,15 +1074,15 @@ export function isS3ReadRefusal(err: unknown): err is S3ReadError {
  * fallback throws a permission error. The standalone routes answer that
  * refusal with an uncached 503 and Retry-After.
  */
-async function loadVersionJson(
+async function fetchVersionJson(
   options: PresignedUrlOptions,
   datasetId: string,
   version: string,
   suffix: "-summary" | "-records",
   label: string,
-): Promise<string | null> {
+): Promise<Response | null> {
   const { bucket, region, endpointUrl } = options;
-  const key = versionArtifactKey(datasetId, version, suffix);
+  const key = versionArtifactKey(datasetId, toVersionTag(version), suffix);
   const encodedKey = key.split("/").map(encodeURIComponent).join("/");
   const origin = (endpointUrl ?? `https://${bucket}.s3.${region}.amazonaws.com`).replace(
     /\/+$/,
@@ -1024,7 +1139,19 @@ async function loadVersionJson(
     throw new S3ReadError(`Failed to get ${label}: HTTP ${status}`, kind, status);
   }
 
-  return response.text();
+  return response;
+}
+
+/** The text of fetchVersionJson, or null on 404. */
+async function loadVersionJson(
+  options: PresignedUrlOptions,
+  datasetId: string,
+  version: string,
+  suffix: "-summary" | "-records",
+  label: string,
+): Promise<string | null> {
+  const response = await fetchVersionJson(options, datasetId, version, suffix, label);
+  return response ? response.text() : null;
 }
 
 /**
@@ -1042,19 +1169,44 @@ export async function loadSummary(
   return loadVersionJson(options, datasetId, version, "-summary", "loadSummary");
 }
 
-/**
- * Get a records.json sibling artifact from S3 (#615). Returns null if not
- * found. Stored at `<datasetId>/version/v<version>-records.json`; written by
- * the central generate-records workflow alongside manifest/summary. Like
- * loadSummary it is a static-passthrough artifact (the emitter owns the
- * neuroschema-record array shape).
- */
-export async function loadRecords(
+/** Buffer at most this much declared data for hashing and caching to limit Worker memory use. */
+const MAX_BUFFERED_RECORDS_BYTES = 32 * 1024 * 1024;
+
+/** Hash the exact records bytes, or stream a known oversized artifact without a validator. */
+export async function loadRecordsWithEtag(
   options: PresignedUrlOptions,
   datasetId: string,
   version: string,
-): Promise<string | null> {
-  return loadVersionJson(options, datasetId, version, "-records", "loadRecords");
+): Promise<
+  | { body: ArrayBuffer; etag: string }
+  | { body: ReadableStream<Uint8Array> | null; etag: null }
+  | null
+> {
+  const readFailure = (err: unknown) => {
+    if (err instanceof S3ReadError) throw err;
+    throw new S3ReadError(
+      `loadRecordsWithEtag transport failed: ${err instanceof Error ? err.message : String(err)}`,
+      "transport",
+      0,
+    );
+  };
+  const response = await fetchVersionJson(
+    options,
+    datasetId,
+    version,
+    "-records",
+    "loadRecordsWithEtag",
+  ).catch(readFailure);
+  if (!response) return null;
+  if (Number(response.headers.get("Content-Length")) > MAX_BUFFERED_RECORDS_BYTES) {
+    return { body: response.body, etag: null };
+  }
+  const bytes = await response.arrayBuffer().catch(readFailure);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  const hex = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join(
+    "",
+  );
+  return { body: bytes, etag: `"sha256:${hex}"` };
 }
 
 /**
@@ -1074,7 +1226,7 @@ export async function headVersionArtifact(
 ): Promise<boolean> {
   const { bucket, region } = options;
   const aws = createS3Client(options);
-  const key = versionArtifactKey(datasetId, version, suffix);
+  const key = versionArtifactKey(datasetId, toVersionTag(version), suffix);
   const encodedKey = key.split("/").map(encodeURIComponent).join("/");
   const url = `https://${bucket}.s3.${region}.amazonaws.com/${encodedKey}`;
 
@@ -2246,8 +2398,8 @@ export async function hasPublicRead(
  * instead of the pre-#1491 bare `v1.0.0.zip` -- no
  * `response-content-disposition` header involved, by owner decision (#1491).
  */
-export function archiveKey(datasetId: string, version: string): string {
-  const versionTag = version.startsWith("v") ? version : `v${version}`;
+export function archiveKey(datasetId: string, version: VersionTag): string {
+  const versionTag = toVersionTag(version);
   return `${datasetId}/archives/${datasetId}_${versionTag}.zip`;
 }
 
@@ -2261,8 +2413,8 @@ export function archiveKey(datasetId: string, version: string): string {
  * and its one call site in `resolveArchiveKey` once the sweep has run
  * against every pre-#1491 archive -- that is the whole removal.
  */
-export function legacyArchiveKey(datasetId: string, version: string): string {
-  const versionTag = version.startsWith("v") ? version : `v${version}`;
+export function legacyArchiveKey(datasetId: string, version: VersionTag): string {
+  const versionTag = toVersionTag(version);
   return `${datasetId}/archives/${versionTag}.zip`;
 }
 
@@ -2342,11 +2494,11 @@ export async function resolveArchiveKey(
   datasetId: string,
   version: string,
 ): Promise<string | null> {
-  const newKey = archiveKey(datasetId, version);
+  const newKey = archiveKey(datasetId, toVersionTag(version));
   if (await headArchiveKey(options, newKey)) return newKey;
   // #1491 TRANSITION FALLBACK: remove this branch (and legacyArchiveKey)
   // once the lead confirms the rename sweep has reached every archive.
-  const oldKey = legacyArchiveKey(datasetId, version);
+  const oldKey = legacyArchiveKey(datasetId, toVersionTag(version));
   if (await headArchiveKey(options, oldKey)) return oldKey;
   return null;
 }

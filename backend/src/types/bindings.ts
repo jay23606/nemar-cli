@@ -131,6 +131,8 @@ export interface Bindings {
   // use its access token. Needs COMPUTE_ENABLED too, is absent from wrangler-sccn.toml like the other
   // two, and is pinned by the same test.
   COMPUTE_RUNNERS_ENABLED?: string;
+  // The production runner-feed cron requires this switch and both runner compute switches.
+  COMPUTE_RUNNER_FEED_ENABLED?: string;
 
   // The Tapis tenant the compute gateway submits to (epic #2005 phase A4, services/tapis/config.ts).
   // Worker secrets or owner-set variables, NEVER in wrangler-sccn.toml: a tenant name is not public.
@@ -470,6 +472,8 @@ export interface Bindings {
   // reads as `auto_require`.
   PR_REVIEW_AUTO_REQUIRE?: string; // "1" lets the automatic paths put the review ruleset on
   CENTRAL_CHECK_DISPATCH?: string;
+  // Owner switch. Only "1" allows the production sweep to redispatch a merge.
+  PR_MERGE_TAG_SWEEP_DISPATCH_ENABLED?: string;
 
   // Publication review (ADR 0102). When PUBLICATION_REVIEW_ENABLED is exactly "1", a stored
   // identifier-screen result whose gate is clear or acknowledge starts a model review of the

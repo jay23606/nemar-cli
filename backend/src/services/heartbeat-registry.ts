@@ -30,7 +30,13 @@
  */
 
 export type HeartbeatSource = "worker" | "github" | "host";
-export type WorkerTick = "30m" | "daily" | "mesh" | "import-release";
+export type WorkerTick =
+  | "30m"
+  | "daily"
+  | "mesh"
+  | "import-release"
+  | "runner-feed"
+  | "availability-report";
 
 /** What every entry carries. */
 interface EntryBase {
@@ -216,8 +222,32 @@ const ENTRIES: HeartbeatEntry[] = [
     wired: true,
   },
 
+  {
+    id: "tick-runner-feed",
+    source: "worker",
+    crons: ["10,40 * * * *"],
+    everyMinutes: HALF_HOUR,
+    graceMinutes: workerGrace(HALF_HOUR),
+    environments: "production",
+    wired: true,
+  },
+
+  {
+    id: "tick-availability-report",
+    source: "worker",
+    // The availability report sweep's own trigger (#3300), production's only.
+    crons: ["50 3 * * *"],
+    everyMinutes: DAY,
+    graceMinutes: workerGrace(DAY),
+    environments: "production",
+    wired: true,
+  },
+
   // `scheduled()`, the MeSH mirror's trigger.
   worker("mesh-sync", "mesh"),
+
+  // `scheduled()`, the availability report sweep's trigger.
+  worker("availability-report-sweep", "availability-report"),
 
   // `scheduled()`, the held-import release trigger, in call order.
   worker("import-release-sweep", "import-release", "production", HALF_HOUR),
@@ -237,6 +267,7 @@ const ENTRIES: HeartbeatEntry[] = [
   worker("compute-cancel", "30m"),
   worker("compute-uploads", "30m"),
   worker("compute-runner-queue", "30m"),
+  worker("compute-runner-feed", "runner-feed", "production", HALF_HOUR),
   // `[compute-derivatives]` tags the tick here and the daily sweep below.
   worker("compute-derivatives-tick", "30m"),
   worker("access-report", "30m"),
@@ -257,6 +288,7 @@ const ENTRIES: HeartbeatEntry[] = [
   worker("repull-dispatch", "daily"),
   worker("repull-scheduler", "daily"),
   worker("pr-check-sweep", "daily"),
+  worker("pr-merge-tag-sweep", "daily"),
   worker("compute-pipeline-dispatch", "daily"),
   worker("compute-tenant-week", "daily"),
   worker("compute-retention", "daily"),
@@ -266,7 +298,6 @@ const ENTRIES: HeartbeatEntry[] = [
   worker("import-coverage", "daily"),
   // Called on Mondays only (`shouldRunWeeklySummary`).
   worker("import-weekly", "daily", "production", WEEK),
-  worker("availability-report-sweep", "daily"),
   worker("recording-stats-sweep", "daily"),
   worker("signal-defaults-sweep", "daily"),
   worker("anonymity-sweep", "daily"),

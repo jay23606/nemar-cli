@@ -22,6 +22,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "bun";
 import { Miniflare } from "miniflare";
+import { registerRunner } from "../backend/src/services/compute-runners";
 import type { Bindings } from "../backend/src/types/bindings";
 import {
   COMPUTE_KEYS,
@@ -707,6 +708,42 @@ describe("status: the grid (ADR 0134 decision 5, epic #2324 phase 4a)", () => {
     expect(page.stdout).toContain("more: --after nm000104");
   });
 
+  test("status filters interrupted runs and shows I in the cells", async () => {
+    const env = await finishedOne();
+    await env.DB.prepare(
+      "UPDATE compute_pipeline_stamps SET state = 'failed', refusal_code = 'runner_interrupted' WHERE dataset_id = 'nm000104'",
+    ).run();
+    const r = await runCli("admin", ["status", "--status", "interrupted", "--no-sync"]);
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).toContain("interrupted 1");
+    expect(r.stdout).toContain("I interrupted");
+    expect(r.stdout.split("\n").find((line) => line.startsWith("nm000104"))).toMatch(
+      /\sinterrupted\s+(?:\d+\/\d+ )?I\s/,
+    );
+    expect(r.stdout).not.toContain("nm000105");
+  });
+
+  test("status filters held tuples and shows H in the cells", async () => {
+    const env = await finishedOne();
+    await env.DB.prepare(
+      "UPDATE compute_pipeline_stamps SET state = 'failed', refusal_code = 'runner_interrupted' WHERE dataset_id = 'nm000104'",
+    ).run();
+    await env.DB.prepare(
+      `INSERT INTO compute_pipeline_stamps
+         (dataset_id, version, recipe, recipe_version, engine, input, attempt, state, refusal_code)
+       SELECT s.dataset_id, s.version, s.recipe, s.recipe_version, s.engine, s.input,
+              s.attempt + copies.value, s.state, s.refusal_code
+         FROM compute_pipeline_stamps s CROSS JOIN json_each('[1,2,3,4]') copies
+        WHERE s.dataset_id = 'nm000104'`,
+    ).run();
+    const r = await runCli("admin", ["status", "--status", "held", "--no-sync"]);
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).toContain("held 1");
+    expect(r.stdout.split("\n").find((line) => line.startsWith("nm000104"))).toMatch(
+      /\sheld\s+(?:\d+\/\d+ )?H\s/,
+    );
+  });
+
   test("a cell's mark that is an Object prototype word is printed as the word, not looked up (MUTATION: index the table)", () => {
     for (const mark of ["constructor", "toString", "__proto__", "hasOwnProperty"]) {
       const text = cellText({
@@ -967,18 +1004,20 @@ describe("run --executor runner (portable compute, ADR 0121)", () => {
     seams.NEMAR_ZARR_INDEX_BASE = previousSeams.index;
   });
 
-  async function zarrWorld() {
+  async function zarrWorld(datasets = ["nm000104"]) {
     const env = fx.env();
     await seedPipelinesAccount(env);
-    await seedEegDataset(env, "nm000104");
     github.reset();
-    github.tag("nm000104", "v1.0.0", COMMIT);
-    github.index("nm000104", sizedServingIndex(COMMIT));
-    await env.DB.prepare(
-      "UPDATE datasets SET zarr_source_commit = ?1, zarr_status = 'ready', zarr_store_count = 3 WHERE dataset_id = 'nm000104'",
-    )
-      .bind(COMMIT)
-      .run();
+    for (const id of datasets) {
+      await seedEegDataset(env, id);
+      github.tag(id, "v1.0.0", COMMIT);
+      github.index(id, sizedServingIndex(COMMIT));
+      await env.DB.prepare(
+        "UPDATE datasets SET zarr_source_commit = ?1, zarr_status = 'ready', zarr_store_count = 3 WHERE dataset_id = ?2",
+      )
+        .bind(COMMIT, id)
+        .run();
+    }
     return env;
   }
 
@@ -1294,15 +1333,111 @@ describe("run --executor runner (portable compute, ADR 0121)", () => {
     );
   });
 
-  test("a runner run over --eligible, an executor that is not a word and an input that is not a word are refused before anything is sent (MUTATION: drop the local check)", async () => {
+  async function runnerQueueWorld(extraIds: string[] = []) {
+    workerEnv = { ...ZARR_WORKER, COMPUTE_RUNNERS_ENABLED: "1" };
+    const env = await zarrWorld([
+      "nm000104",
+      "nm000105",
+      "nm000106",
+      "nm000107",
+      "nm000108",
+      ...extraIds,
+    ]);
+    github.index("nm000104", {
+      source_commit: COMMIT,
+      store_count: 1,
+      stores: [{ groups: [{ modality: "EEG" }] }],
+    });
+    github.index("nm000105", sizedServingIndex(COMMIT, { channels: 46, samples: 21_595_500 }));
+    await registerRunner(env.DB, fx.ownerId, {
+      name: "queue_cpu",
+      pool: "cpu",
+      cores: 16,
+      memory_mb: 64_000,
+      gpus: 0,
+      scratch_gb: 500,
+      backend: "local",
+      runtimes: ["docker"],
+      arch: "amd64",
+      accounting: "none",
+      site: "lab_a",
+      trust: "lab",
+    });
+    return env;
+  }
+
+  test("runner --eligible --limit 2 --dry-run prints memory, skipped counts and free live slots", async () => {
+    const env = await runnerQueueWorld();
+    const r = await runCli("admin", [
+      "run",
+      "nemar-floor",
+      "--executor",
+      "runner",
+      "--eligible",
+      "--limit",
+      "2",
+      "--dry-run",
+    ]);
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).toContain("runner room now: 64 left of the runners' live cap of 64");
+    expect(r.stdout).toContain("skipped 1 with unsized serving indexes");
+    expect(r.stdout).toContain("skipped 1: needs_runner_memory");
+    expect(r.stdout).toContain("nm000106 v1.0.0, memory");
+    expect(r.stdout).toContain("nm000107 v1.0.0, memory");
+    expect(r.stdout).not.toContain("nm000108");
+    expect(r.stdout + r.stderr).not.toContain("A runner run names one dataset with --dataset");
+    expect(await count(env, "compute_jobs")).toBe(0);
+  });
+
+  test("runner --eligible --dry-run reports scan_budget alongside a partial preview", async () => {
+    const datasets = Array.from({ length: 51 }, (_, i) => `nm${String(104 + i).padStart(6, "0")}`);
+    const env = await runnerQueueWorld(datasets.slice(5));
+    for (const id of datasets.slice(1)) {
+      github.index(id, {
+        source_commit: COMMIT,
+        store_count: 1,
+        stores: [{ groups: [{ modality: "EEG" }] }],
+      });
+    }
+    github.index("nm000104", sizedServingIndex(COMMIT));
+    const r = await runCli("admin", [
+      "run",
+      "nemar-floor",
+      "--executor",
+      "runner",
+      "--eligible",
+      "--limit",
+      "2",
+      "--dry-run",
+    ]);
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).toContain("nm000104 v1.0.0, memory");
+    expect(r.stdout).toContain("skipped 49 with unsized serving indexes");
+    expect(r.stdout).toContain(
+      "The run read its 50 serving indexes without filling the room; run it again, or repair the unsized indexes it skipped. (scan_budget)",
+    );
+    expect(await count(env, "compute_pipeline_stamps")).toBe(0);
+  });
+
+  test("runner --eligible prints the live_cap stop and the room before dispatch", async () => {
+    const env = await runnerQueueWorld();
+    await setPolicy(env.DB, fx.ownerId, { runners: { maxLiveJobs: { cpu: 1, gpu: 8 } } });
+    const r = await runCli("admin", ["run", "nemar-floor", "--eligible", "--executor", "runner"]);
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).toContain("dispatched 1");
+    expect(r.stdout).toContain("The runner pool has reached its live cap. (live_cap)");
+    expect(r.stdout).toContain("runner room before the run: 1 left of the runners' live cap of 1");
+    expect(await count(env, "compute_jobs")).toBe(1);
+  });
+
+  test("an executor that is not a word and an input that is not a word are refused before anything is sent (MUTATION: drop the local check)", async () => {
     for (const args of [
-      ["run", "nemar-floor", "--eligible", "--executor", "runner"],
       ["run", "nemar-floor", "--dataset", "nm000104", "--executor", "ssh"],
       ["run", "nemar-floor", "--dataset", "nm000104", "--input", "parquet"],
     ]) {
       const r = await runCli("admin", args);
       expect([args, r.exitCode]).toEqual([args, 1]);
-      expect(r.stderr + r.stdout).toMatch(/--executor|--input|runner run names one dataset/);
+      expect(r.stderr + r.stdout).toMatch(/--executor|--input/);
     }
     expect(seen).toEqual([]);
   });

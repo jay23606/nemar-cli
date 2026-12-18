@@ -297,6 +297,7 @@ import { publishCommand } from "./admin-publish.js";
 import { repullCommand } from "./admin-repull.js";
 import { storageCommand } from "./admin-storage.js";
 import { upstreamStatusCommand } from "./admin-upstream-status.js";
+import { formatSharedKeyNameMarker } from "./auth.js";
 
 /**
  * Fetch a file from a GitHub repo via the gh CLI, returning its decoded content.
@@ -1689,7 +1690,10 @@ adminKeysCommand
       }
       console.log(`\n${chalk.cyan(`Keys for ${username}`)} (${result.keys.length} total)\n`);
       for (const key of result.keys) {
-        console.log(`  ${chalk.cyan(`#${key.id}`)} ${key.name ?? chalk.dim("(unnamed)")}`);
+        const name = key.name ?? chalk.dim("(unnamed)");
+        console.log(
+          `  ${chalk.cyan(`#${key.id}`)} ${name}${formatSharedKeyNameMarker(key.name_live_count)}`,
+        );
         console.log(`    Prefix:  ${key.prefix}`);
         console.log(`    Created: ${new Date(key.created_at).toLocaleDateString()}`);
         console.log(
@@ -8917,18 +8921,31 @@ addApplyOption(
         const scan = await doctorScan({ check, datasetId });
         findings = scan.results[check]?.findings ?? [];
       } catch (err) {
-        spinner.fail("Doctor scan failed");
-        console.error(chalk.red(errorDetail(err)));
+        const message = errorDetail(err);
+        if (options.json) {
+          spinner.stop();
+          await writeJson({ error: message }, 2);
+        } else {
+          spinner.fail("Doctor scan failed");
+          console.error(chalk.red(message));
+        }
         process.exit(1);
         return;
       }
       if (findings.length === 0) {
         spinner.succeed(`${check}: nothing to fix`);
-        if (options.json) await writeJson({ check, total: 0, results: [] }, 2);
+        if (options.json) {
+          await writeJson(
+            { check, total: 0, fixed: 0, skipped: 0, failed: 0, resolved: 0, results: [] },
+            2,
+          );
+        }
         return;
       }
       spinner.stop();
-      console.log(`${chalk.bold(check)}: ${findings.length} finding(s) to fix`);
+      if (!options.json) {
+        console.log(`${chalk.bold(check)}: ${findings.length} finding(s) to fix`);
+      }
 
       const datasetIds = [...new Set(findings.map((f) => f.dataset_id))];
       spinner.start();
@@ -8945,17 +8962,21 @@ addApplyOption(
         {
           onDataset: (id, perDataset) => {
             spinner.stop();
-            if (perDataset.length === 0) {
-              console.log(`  resolved ${id}: healed between the scan and its fix turn`);
-            }
-            for (const r of perDataset) {
-              const label = `${r.dataset_id}${r.version ? `@v${r.version}` : ""}`;
-              if (r.status === "fixed") {
-                console.log(`  ${chalk.green("fixed")}   ${label}`);
-              } else if (r.status === "skipped") {
-                console.log(`  skipped ${label}: ${r.message ?? "already healthy"}`);
-              } else {
-                console.log(`  ${chalk.red("FAILED")}  ${label}: ${r.message ?? "unknown error"}`);
+            if (!options.json) {
+              if (perDataset.length === 0) {
+                console.log(`  resolved ${id}: healed between the scan and its fix turn`);
+              }
+              for (const r of perDataset) {
+                const label = `${r.dataset_id}${r.version ? `@v${r.version}` : ""}`;
+                if (r.status === "fixed") {
+                  console.log(`  ${chalk.green("fixed")}   ${label}`);
+                } else if (r.status === "skipped") {
+                  console.log(`  skipped ${label}: ${r.message ?? "already healthy"}`);
+                } else {
+                  console.log(
+                    `  ${chalk.red("FAILED")}  ${label}: ${r.message ?? "unknown error"}`,
+                  );
+                }
               }
             }
             spinner.start();
@@ -11168,7 +11189,7 @@ adminUsersCommand.addCommand(duplicatesCommand);
  * `nemar admin users collaborations USERNAME` reads GitHub for every dataset the account is a
  * collaborator of (through `POST /admin/collaborators/reconcile`) and prints what it shows.
  *
- * A dry run by default. `--apply` stamps the states; `--reinvite` alone only says what would be
+ * A dry run by default. `--apply` stamps states and updates GitHub roles; `--reinvite` alone only says what would be
  * renewed; `--reinvite --apply` re-creates the `expired` and `absent` invitations, each of which
  * makes GitHub mail the invitee, at most the server's renewal cap per call. The scope is always the
  * one named account, never a predicate over accounts.
@@ -11195,29 +11216,29 @@ const collaborationsCommand = new Command("collaborations")
   .option("--json", "Output the server's answer as JSON instead of the table");
 addApplyOption(
   collaborationsCommand,
-  "Record the state GitHub shows for every collaborator of the datasets read; with --reinvite, also re-invite this account (GitHub mails it)",
+  "Record grant states and update this account's GitHub role on eligible dataset repositories; with --reinvite, also renew invitations (GitHub mails the account)",
 );
 collaborationsCommand.addHelpText(
   "after",
   `
 A dry run is the default: without --apply nothing is written and nothing is sent.
 
-  (no flag)            read GitHub and print each grant's state; writes nothing
-  --apply              also record the state GitHub shows, for every
-                       collaborator of each dataset read
+  (no flag)            show grant states and planned GitHub role changes
+  --apply              record grant states and update this account's GitHub
+                       role on eligible dataset repositories
   --reinvite           print what would be re-invited; sends nothing
   --reinvite --apply   re-invite this account's expired and absent grants;
                        GitHub mails the account once per invitation
 
 Datasets are read in dataset id order, --limit per call. While 'remaining' is
 above zero the command prints the next one to run, with --after; the pass is
-over when it prints none.
+over when it prints none. A full --apply pass for the account covers any
+owed direct role changes in the selected scope.
 
 The exit code speaks for this batch only: 0 when nothing remains after it,
 every repository it read could be read, and every grant is settled (nothing
-left to send). Datasets an earlier batch could not read are named in that
-batch's output, to repair with --dataset. A plain read without --reinvite
-reports states; its exit code does not judge them.
+left to send). The next batch retries transient GitHub failures. For a
+repository whose read failed permanently, repair it and rerun with --dataset.
 
 Examples:
   $ nemar admin users collaborations lovelace
@@ -11256,7 +11277,7 @@ function printCollaborations(res: CollaboratorReconcileResponse, next: string | 
       chalk.yellow(
         res.reinvite
           ? "DRY RUN: nothing was written and no invitation was sent. Add --apply to send them."
-          : "DRY RUN: nothing was written. Add --apply to record the states.",
+          : "DRY RUN: nothing was written. Add --apply to record states and apply eligible role changes.",
       ),
     );
   }
@@ -11291,16 +11312,30 @@ function printCollaborations(res: CollaboratorReconcileResponse, next: string | 
     : `would_renew=${res.would_renew}`;
   console.log(chalk.cyan(`${renewal} remaining=${res.remaining} stopped=${res.stopped ?? "none"}`));
   if (res.unavailable.length > 0) {
-    console.log(
-      chalk.red(`GitHub could not be read for: ${res.unavailable.join(", ")} (nothing recorded)`),
+    const unavailable = res.unavailable.map((id) => {
+      const reason = res.unavailable_reasons?.[id];
+      return reason ? `${id} (${reason})` : id;
+    });
+    console.error(
+      chalk.red(`GitHub could not be read for: ${unavailable.join(", ")} (nothing recorded)`),
     );
   }
-  if (res.accepted_without_push.count > 0) {
-    console.log(
-      chalk.yellow(
-        `Accepted without push access: ${res.accepted_without_push.dataset_ids.join(", ")}`,
-      ),
-    );
+  const demoteLabel = res.apply ? "demoted" : "would_demote";
+  const promoteLabel = res.apply ? "promoted" : "would_promote";
+  console.log(
+    chalk.cyan(
+      `${demoteLabel}=${res.demoted ?? 0} ${promoteLabel}=${res.promoted ?? 0} untouched=${res.untouched ?? 0} role_errors=${res.role_errors ?? 0}`,
+    ),
+  );
+  for (const { dataset_id, demoted, promoted } of res.role_changes ?? []) {
+    const changes = [];
+    if (demoted.length) changes.push(`${demoteLabel}=${demoted.join(",")}`);
+    if (promoted.length) changes.push(`${promoteLabel}=${promoted.join(",")}`);
+    console.log(`  ${dataset_id} ${changes.join(" ")}`);
+  }
+  const belowTier = res.accepted_below_tier ?? res.accepted_without_push;
+  if (belowTier?.count) {
+    console.log(chalk.yellow(`Accepted below tier: ${belowTier.dataset_ids.join(", ")}`));
   }
   if (res.stray_invitations > 0) {
     console.log(chalk.dim(`Invitations matching no collaborator record: ${res.stray_invitations}`));

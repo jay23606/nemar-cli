@@ -1355,7 +1355,27 @@
     "test/release-only-recipe.unit.test.ts": 133,
     "backend/test/compute-release-recompute.test.ts": 2801,
     "test/admit-pipeline-release-workflow.unit.test.ts": 213,
-    "test/identifier-screen-imports.unit.test.ts": 309
+    "backend/test/sql-time.test.ts": 542,
+    "backend/test/auth-expiry-format.test.ts": 445,
+    "backend/test/session-ip-hash.test.ts": 1670,
+    "test/deployed-workflow-parity-rule.unit.test.ts": 282,
+    "backend/test/collaborator-access-route.test.ts": 2020,
+    "backend/test/collaborator-attestation-migration.test.ts": 1600,
+    "backend/test/upload-gate-permission.test.ts": 1900,
+    "backend/test/data-records-etag.test.ts": 2590,
+    "test/nemar-process-pin.unit.test.ts": 597,
+    "test/identifier-screen-imports.unit.test.ts": 309,
+    "backend/test/pr-merge-tag-sweep.test.ts": 819,
+    "backend/test/pr-merge-tag-sweep-switch-flag.test.ts": 65,
+    "backend/test/import-retry-manifest-cap.test.ts": 590,
+    "backend/test/availability-report-read-bounds.test.ts": 1390,
+    "backend/test/contents-base64.test.ts": 130,
+    "test/version-brand.unit.test.ts": 20,
+    "backend/test/page-bundle.unit.test.ts": 90,
+    "backend/test/s3-version-keys.test.ts": 60,
+    "backend/test/zod4-wire.test.ts": 120,
+    "test/zod-call-sites.unit.test.ts": 150,
+    "backend/test/notice-minute-expiry.test.ts": 300
   },
   "version": 1
 }
