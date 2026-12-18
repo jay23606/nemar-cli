@@ -60,6 +60,22 @@ import { PREFIX } from "../migration-prefixes";
 /** The migrations directory, relative to the repository root. */
 export const MIGRATIONS_PATH = "backend/src/db/migrations";
 
+/**
+ * Migrations on `dev` and `main` that no database ever recorded, by file name, with why: refusal 2
+ * (an edited migration) becomes a notice for these names only. Refusal 1 still holds for them.
+ * An entry is a statement about every D1 database, checked against `d1_migrations` before it was
+ * added, and nothing else qualifies a file: the rule that an applied migration is never changed
+ * stands for every other name.
+ */
+export const NEVER_APPLIED_MIGRATIONS: ReadonlyMap<string, string> = new Map([
+  [
+    "0209_auth_expiry_format.sql",
+    "its 77-byte GLOB failed the 0.10.79 production deploy (D1 refuses a pattern over 50 bytes) " +
+      "before anything was applied; production and staging d1_migrations both ended at 0208 " +
+      "(read 2026-12-18), so the pattern was fixed in place",
+  ],
+]);
+
 /** What {@link checkMigrationNumbers} found: refusals, notices, and the success line. */
 export interface MigrationNumberCheck {
   problems: string[];
@@ -132,6 +148,10 @@ export function checkMigrationNumbers(
     if (headText === baseText) continue;
     if (migrationSql(headText) === migrationSql(baseText)) {
       notices.push(`comment-only edit of applied ${name}`);
+    } else if (NEVER_APPLIED_MIGRATIONS.has(name)) {
+      notices.push(
+        `edit of ${name}, which no database applied: ${NEVER_APPLIED_MIGRATIONS.get(name)}`,
+      );
     } else {
       problems.push(
         `applied migration ${name} was edited; an applied migration is never changed, add a new one`,

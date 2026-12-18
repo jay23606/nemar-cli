@@ -14,6 +14,10 @@ import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse } from "yaml";
+import {
+  NEVER_APPLIED_MIGRATIONS,
+  checkMigrationNumbers,
+} from "../scripts/ci/migration-number-check";
 
 const SCRIPT = join(import.meta.dir, "../scripts/ci/migration-number-check.ts");
 const MIGRATIONS = "backend/src/db/migrations";
@@ -470,5 +474,49 @@ describe("the lint job runs the migration number check", () => {
         ],
       });
     });
+  });
+});
+
+describe("migration-number-check: migrations no database applied", () => {
+  const oldSql = "UPDATE t SET x = 1 WHERE x GLOB '[0-9][0-9][0-9][0-9]';\n";
+  const newSql = "UPDATE t SET x = 1 WHERE x GLOB '[0-9]???';\n";
+  const base = (name: string) =>
+    new Map([
+      ["0207_before.sql", "CREATE TABLE b (id INTEGER);\n"],
+      [name, oldSql],
+    ]);
+
+  test("0209 is the one declared entry, with its reason", () => {
+    expect([...NEVER_APPLIED_MIGRATIONS.keys()]).toEqual(["0209_auth_expiry_format.sql"]);
+    expect(NEVER_APPLIED_MIGRATIONS.get("0209_auth_expiry_format.sql")).toContain("0208");
+  });
+
+  test("an edit of 0209's SQL passes with a notice naming the reason", () => {
+    const name = "0209_auth_expiry_format.sql";
+    const head = new Map(base(name));
+    head.set(name, newSql);
+    const r = checkMigrationNumbers(base(name), head);
+    expect(r.problems).toEqual([]);
+    expect(r.notices).toEqual([
+      `edit of ${name}, which no database applied: ${NEVER_APPLIED_MIGRATIONS.get(name)}`,
+    ]);
+  });
+
+  test("the same edit of any other applied migration still fails", () => {
+    const name = "0208_import_scrub_unchecked_key_set.sql";
+    const head = new Map(base(name));
+    head.set(name, newSql);
+    expect(checkMigrationNumbers(base(name), head).problems).toEqual([
+      `applied migration ${name} was edited; an applied migration is never changed, add a new one`,
+    ]);
+  });
+
+  test("deleting 0209 still fails", () => {
+    const name = "0209_auth_expiry_format.sql";
+    const head = new Map(base(name));
+    head.delete(name);
+    expect(checkMigrationNumbers(base(name), head).problems).toEqual([
+      `applied migration ${name} was deleted or renamed; restore it`,
+    ]);
   });
 });
