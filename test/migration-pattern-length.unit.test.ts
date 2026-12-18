@@ -5,6 +5,10 @@
  * the 0.10.79 production deploy at "Apply D1 migrations". This reads every migration as
  * text and holds each literal pattern to D1's limit; the second test feeds it that line.
  *
+ * The scanner knows `--` comments and single-quoted literals with `''`; no migration uses a
+ * block comment or builds a pattern from a bound value or `||`, and one that does would need
+ * the scanner taught first.
+ *
  * Real filesystem, no mocks.
  */
 
@@ -17,8 +21,13 @@ const MIGRATIONS_DIR = join(import.meta.dir, "../backend/src/db/migrations");
 /** D1's SQLITE_LIMIT_LIKE_PATTERN_LENGTH, in bytes. */
 const D1_PATTERN_LIMIT = 50;
 
+/** How many LIKE or GLOB literals the scanner reads in `sql`, of any length. */
+function countPatterns(sql: string): number {
+  return overlongPatterns(sql, "", -1).length;
+}
+
 /** Each `LIKE '...'` or `GLOB '...'` literal longer than the limit, outside `--` comments. */
-function overlongPatterns(sql: string, file: string): string[] {
+function overlongPatterns(sql: string, file: string, limit = D1_PATTERN_LIMIT): string[] {
   // One pass that knows string literals, so a `--` inside one (0109's GLOB '*--*') is text,
   // and a `--` outside one starts a comment that runs to the end of the line.
   const found: string[] = [];
@@ -51,7 +60,7 @@ function overlongPatterns(sql: string, file: string): string[] {
     }
     const keyword = /\b(LIKE|GLOB)\s*$/i.exec(code)?.[1];
     const bytes = Buffer.byteLength(literal, "utf8");
-    if (keyword && bytes > D1_PATTERN_LIMIT) {
+    if (keyword && bytes > limit) {
       found.push(`${file}: ${keyword} pattern of ${bytes} bytes: '${literal}'`);
     }
     code += "''";
@@ -65,6 +74,11 @@ describe("D1 migration LIKE and GLOB patterns", () => {
       .filter((f) => f.endsWith(".sql"))
       .flatMap((f) => overlongPatterns(readFileSync(join(MIGRATIONS_DIR, f), "utf8"), f));
     expect(problems, problems.join("\n")).toEqual([]);
+    // Not vacuous: the directory holds migrations whose patterns the scanner reads.
+    const seen = readdirSync(MIGRATIONS_DIR)
+      .filter((f) => f.endsWith(".sql"))
+      .reduce((n, f) => n + countPatterns(readFileSync(join(MIGRATIONS_DIR, f), "utf8")), 0);
+    expect(seen).toBeGreaterThan(100);
   });
 
   test("the pattern that failed the 0.10.79 deploy is caught, and the same text in a comment is not", () => {
