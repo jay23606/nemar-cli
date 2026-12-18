@@ -10,6 +10,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -478,44 +479,54 @@ describe("the lint job runs the migration number check", () => {
 });
 
 describe("migration-number-check: migrations no database applied", () => {
-  const oldSql = "UPDATE t SET x = 1 WHERE x GLOB '[0-9][0-9][0-9][0-9]';\n";
-  const newSql = "UPDATE t SET x = 1 WHERE x GLOB '[0-9]???';\n";
-  const base = (name: string) =>
+  const name = "0209_auth_expiry_format.sql";
+  // The text 0209 had on `main` when the 0.10.79 deploy refused it: the one base text the
+  // exemption waives an edit from.
+  const brokenSql = readFileSync(
+    join(import.meta.dir, "fixtures/never-applied-migrations/0209_auth_expiry_format.broken.sql"),
+    "utf8",
+  );
+  const fixedSql = readFileSync(join(import.meta.dir, "..", MIGRATIONS, name), "utf8");
+  const tree = (file: string, text: string) =>
     new Map([
       ["0207_before.sql", "CREATE TABLE b (id INTEGER);\n"],
-      [name, oldSql],
+      [file, text],
     ]);
+  const reason = NEVER_APPLIED_MIGRATIONS.get(name)?.reason;
 
-  test("0209 is the one declared entry, with its reason", () => {
-    expect([...NEVER_APPLIED_MIGRATIONS.keys()]).toEqual(["0209_auth_expiry_format.sql"]);
-    expect(NEVER_APPLIED_MIGRATIONS.get("0209_auth_expiry_format.sql")).toContain("0208");
+  test("0209 is the one declared entry, pinned to the broken text, with its reason", () => {
+    expect([...NEVER_APPLIED_MIGRATIONS.keys()]).toEqual([name]);
+    const sha = createHash("sha256").update(brokenSql).digest("hex");
+    expect(NEVER_APPLIED_MIGRATIONS.get(name)?.baseSha256).toBe(sha);
+    expect(brokenSql).toContain("[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*Z");
+    expect(reason).toContain("0208");
   });
 
-  test("an edit of 0209's SQL passes with a notice naming the reason", () => {
-    const name = "0209_auth_expiry_format.sql";
-    const head = new Map(base(name));
-    head.set(name, newSql);
-    const r = checkMigrationNumbers(base(name), head);
+  test("the fix of the broken 0209 passes with a notice naming the reason", () => {
+    const r = checkMigrationNumbers(tree(name, brokenSql), tree(name, fixedSql));
     expect(r.problems).toEqual([]);
-    expect(r.notices).toEqual([
-      `edit of ${name}, which no database applied: ${NEVER_APPLIED_MIGRATIONS.get(name)}`,
-    ]);
+    expect(r.notices).toEqual([`edit of ${name}, which no database applied: ${reason}`]);
   });
 
-  test("the same edit of any other applied migration still fails", () => {
-    const name = "0208_import_scrub_unchecked_key_set.sql";
-    const head = new Map(base(name));
-    head.set(name, newSql);
-    expect(checkMigrationNumbers(base(name), head).problems).toEqual([
+  test("a further edit of the fixed 0209 fails: the exemption is spent", () => {
+    const edited = fixedSql.replace("??:??:??*Z", "??:??:??.*Z");
+    expect(edited).not.toBe(fixedSql);
+    expect(checkMigrationNumbers(tree(name, fixedSql), tree(name, edited)).problems).toEqual([
       `applied migration ${name} was edited; an applied migration is never changed, add a new one`,
     ]);
   });
 
+  test("the same edit of any other applied migration still fails", () => {
+    const other = "0208_import_scrub_unchecked_key_set.sql";
+    expect(checkMigrationNumbers(tree(other, brokenSql), tree(other, fixedSql)).problems).toEqual([
+      `applied migration ${other} was edited; an applied migration is never changed, add a new one`,
+    ]);
+  });
+
   test("deleting 0209 still fails", () => {
-    const name = "0209_auth_expiry_format.sql";
-    const head = new Map(base(name));
+    const head = tree(name, brokenSql);
     head.delete(name);
-    expect(checkMigrationNumbers(base(name), head).problems).toEqual([
+    expect(checkMigrationNumbers(tree(name, brokenSql), head).problems).toEqual([
       `applied migration ${name} was deleted or renamed; restore it`,
     ]);
   });
