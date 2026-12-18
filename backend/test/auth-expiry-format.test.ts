@@ -168,7 +168,8 @@ test("migration normalizes only UTC ISO expiries and changes zero rows on replay
   const sqlTime = "2026-09-10 11:07:21";
   const offset = "2026-09-10T11:07:21+02:00";
   const lowercase = "2026-09-10t11:07:21.484Z";
-  for (const [index, value] of [iso, sqlTime, offset, lowercase].entries()) {
+  const isoNoMillis = "2026-09-10T11:07:21Z";
+  for (const [index, value] of [iso, sqlTime, offset, lowercase, isoNoMillis].entries()) {
     db.run("INSERT INTO auth_codes (email, code_hash, expires_at) VALUES (?, 'fixture', ?)", [
       `${index}@nemar.test`,
       value,
@@ -191,7 +192,9 @@ test("migration normalizes only UTC ISO expiries and changes zero rows on replay
   const changes = db.query<{ count: number }, []>("SELECT total_changes() AS count");
   const before = changes.get()?.count;
   db.exec(migration);
-  const expected = [sqlTime, sqlTime, offset, lowercase].map((expires_at) => ({ expires_at }));
+  const expected = [sqlTime, sqlTime, offset, lowercase, sqlTime].map((expires_at) => ({
+    expires_at,
+  }));
   expect(db.query("SELECT expires_at FROM auth_codes ORDER BY id").all()).toEqual(expected);
   expect(db.query("SELECT expires_at FROM orcid_link_intents ORDER BY nonce").all()).toEqual(
     expected,
@@ -203,7 +206,7 @@ test("migration normalizes only UTC ISO expiries and changes zero rows on replay
     verification_expires_at: iso,
   });
   const after = changes.get()?.count;
-  expect(after).toBe((before ?? 0) + 2);
+  expect(after).toBe((before ?? 0) + 4);
   db.exec(migration);
   expect(changes.get()?.count).toBe(after);
 });
