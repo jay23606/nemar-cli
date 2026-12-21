@@ -239,7 +239,13 @@ export async function deleteDatasetCascade(
       steps.s3.deleted = s3Result.deleted;
       steps.s3.failed = s3Result.failed;
       if (s3Result.failed.length > 0) {
-        warnings.push(`${s3Result.failed.length} S3 objects failed to delete`);
+        // A root that could not be listed is one entry, `<root>*`, that stands for unknown objects.
+        const unlisted = s3Result.failed.filter((f) => f.key.endsWith("/*"));
+        for (const { key, error } of unlisted) {
+          warnings.push(`S3 deletion failed under ${key}: ${error}`);
+        }
+        const objects = s3Result.failed.length - unlisted.length;
+        if (objects > 0) warnings.push(`${objects} S3 objects failed to delete`);
       }
     } catch (err) {
       if (published !== null) {
@@ -254,6 +260,8 @@ export async function deleteDatasetCascade(
     // harmless (it keeps a now-empty prefix private), so a failure here must
     // not fail the deletion. KEPT while a published derivative remains (or
     // the published rows could not be read): its folder must not turn public.
+    // KEPT too when any object may be left: dropping it would publish what a
+    // failed delete left of a private dataset.
     try {
       if (published === null) {
         warnings.push(
@@ -262,6 +270,10 @@ export async function deleteDatasetCascade(
       } else if (published.length > 0) {
         warnings.push(
           "Bucket-policy carve-out kept: a published derivative of the dataset remains",
+        );
+      } else if (steps.s3.failed.length > 0) {
+        warnings.push(
+          "Bucket-policy carve-out kept: some S3 objects were not deleted, and without it they would be public",
         );
       } else {
         await markDatasetPublic(s3Options, datasetId, policyWriteContext(env));

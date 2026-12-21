@@ -152,6 +152,7 @@ export async function runE2ETest(options: {
         log(ctx, `D1 cleaned: ${result.steps.d1_cleaned}`);
         if (!result.success) {
           const failed = [];
+          if (result.steps.s3_failed) failed.push("S3");
           if (!result.steps.github_recreated) failed.push("GitHub");
           if (!result.steps.d1_cleaned) failed.push("D1");
           throw new Error(`Reset partially failed: ${failed.join(", ")}`);
@@ -202,9 +203,9 @@ export async function runE2ETest(options: {
             {
               name: "nemar-s3",
               bucket: ctx.creds.s3.bucket,
-              prefix: `${TEST_DATASET_ID}/objects`,
+              prefix: ctx.creds.s3.prefix,
               region: ctx.creds.s3.region,
-              publicUrl: `https://${ctx.creds.s3.bucket}.s3.${ctx.creds.s3.region}.amazonaws.com/${TEST_DATASET_ID}/objects`,
+              publicUrl: `https://${ctx.creds.s3.bucket}.s3.${ctx.creds.s3.region}.amazonaws.com/${ctx.creds.s3.prefix}`,
             },
             toS3Credentials(ctx.creds.credentials),
           ),
