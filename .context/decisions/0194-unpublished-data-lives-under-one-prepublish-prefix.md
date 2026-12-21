@@ -1,0 +1,67 @@
+# ADR 0194: Unpublished data lives under one `prepublish/` prefix and is promoted at publication
+
+**Status:** proposed
+**Date:** 2026-12-21
+**Owner:** Seyed Yahya Shirazi
+**Supersedes:** the growth model of ADR 0145 (one bucket-policy entry per private dataset); its compaction stays for the exception list
+
+Direction set by the owner on 2026-12-19 and 2026-12-21; it becomes accepted when the owner approves the epic's merge into `dev`.
+
+## Context
+
+The `nemar` bucket is public by default, and the bucket policy names every private dataset (ADR 0145).
+AWS caps a bucket policy at 20,480 bytes.
+On 2026-12-21 the policy measured 19,994 bytes, for about 1,045 live private datasets.
+Publishing a dataset whose id sits inside a wildcard entry splits that entry, so a publication can grow the policy: by up to 256 bytes inside a decade and 544 inside a hundred.
+Both creating and publishing datasets are therefore about to be refused (#2497, #3209).
+Compaction has bought time twice and cannot fix this, because the policy still grows with the number of private datasets.
+
+## Decision
+
+1. **One prefix is private.**
+   Everything stored for a dataset that has not been published lives under `prepublish/<id>/`: `objects/`, `version/`, `archives/`, `zarr/` and `nemar-derivatives/`.
+   One static entry, `prepublish/*`, keeps it all out of public read, beside `staging/*`.
+   A new dataset adds no policy entry, and a publication writes no policy.
+2. **The location is recorded, never inferred.**
+   A D1 column on `datasets` says where the dataset's data is: `public` (`<id>/`), `prepublish`, or `promoting`.
+   One helper turns the id and that value into a key.
+   No code builds a dataset storage key any other way, and no code derives the location from `visibility`: a legacy private dataset is private and still at `<id>/`.
+   The server sends the prefix to the CLI, and the CLI uses what it is sent.
+3. **Publication promotes.**
+   S3 has no rename, so a promotion is a server-side copy (ADR 0010) followed by a later delete.
+   For each object: copy to `<id>/`, verify the copy, lock it, and only then count it as done.
+   Verification is the size the annex key declares, plus a checksum S3 computed: SHA-256 against a SHA256E key where the copy is a single request, and the full-object CRC64 against the source otherwise.
+   The promotion is resumable, and a repeated run skips the objects already verified.
+   A copy is public when it lands, so promotion runs only where `s3_public_read` runs today: after every gate and the approval.
+4. **git-annex is re-pointed, not rewritten.**
+   The location log names a remote, not a path.
+   Promotion copies the `annex-uuid` marker and records the new `fileprefix` for the same remote on the `git-annex` branch.
+5. **The source is deleted last.**
+   The staged copy stays for a 14-day grace period, which also serves clones that have not fetched the new `fileprefix`.
+   Nothing under `prepublish/` is ever locked, and a lifecycle rule on that prefix alone expires noncurrent versions.
+   No lifecycle rule in this bucket may carry an `Expiration` in days outside that prefix.
+6. **The per-dataset list becomes an exception list.**
+   It keeps the datasets that cannot move or are not worth copying twice: those unpublished after publication (their objects are locked at `<id>/`, ADR 0125), and the few very large deposits the owner names.
+7. **Older clients fail closed.**
+   A CLI that builds `<id>/objects` itself receives credentials that cannot write there.
+   Creating a dataset and requesting upload credentials require a CLI that uses the server's prefix.
+
+## Consequences
+
+- The policy size no longer depends on how many private datasets exist, so neither creation nor publication can be refused by the cap.
+- A publication takes longer, because it copies the data once, and it stores the data twice during the grace period.
+- Every reader of a private dataset's storage, the CI workflows in `nemarDatasets/.github` included, has to ask for the location.
+- New deposits may not go to `prepublish/` until promotion is released, or they could not be published; a switch enforces that order.
+
+## Alternatives considered
+
+- **A separate private bucket:** the same copy, verification and re-pointing, and private by default. It needs a second set of lifecycle, notification and access settings. The helper of decision 2 makes it a configuration change if it is wanted later.
+- **More compaction:** buys time only.
+- **Object tags with a tag-conditioned policy:** no copy, but every object of every public dataset would need a tag, and an object that misses its tag becomes unreadable.
+- **Another storage provider:** a second credential system for data that is meant to be temporary.
+
+## Receipts
+
+- #2497, #3209, #673, #3187 (the cap); #3308 (the key builders); #2938 (staged updates, which can use the same promotion later).
+- Policy sizes: `nemar admin storage policy rewrite --dry-run`, 2026-12-21, and the planner in `backend/src/services/bucket-policy.ts` run on a saved policy; it predicted 19,962 bytes.
+- The `fileprefix` change was tested on a local S3 stand-in with git-annex 10.20261215 on 2026-12-19; the test against Amazon is a gate of phase 4.
