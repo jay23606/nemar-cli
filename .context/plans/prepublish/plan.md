@@ -50,5 +50,6 @@ A rollback puts the carve-out back before it removes a delete marker.
 ## Not in this epic
 
 - Moving data to NEMAR private, and any automatic removal at the end of the window; both wait for NEMAR private to open.
+  0.11.0 is the deadline: by then no dataset outside its window remains in the bucket. Phase 5 delivers the list of what is left.
 - Staged data of dataset updates (#2938); it can reuse phase 4's promotion.
 - Other storage providers.

@@ -56,6 +56,8 @@ Compaction has bought time twice and cannot fix this, because the policy still g
 9. **Enforcement comes in two steps.**
    Now: the depositor sees the date, gets warnings, and at the end of the window can no longer upload; downloads still work, and nothing is deleted automatically (#662).
    Once NEMAR private is open: a dataset at the end of its window is published, moved to NEMAR private, or removed after notice.
+   Until then the bucket does not fully conform: it still holds private datasets that are not meant to be published or are past the window.
+   The owner accepts that gap until 0.11.0, by which every unpublished dataset in the bucket has to be inside its window.
 
 ## Consequences
 
