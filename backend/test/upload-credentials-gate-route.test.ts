@@ -235,6 +235,20 @@ describe("POST /datasets/:id/upload-urls, file names", () => {
       expect(body.upload_urls).toBeUndefined();
     });
   }
+
+  for (const char of ["\t", "\n", "\r"]) {
+    test(`dots around ${JSON.stringify(char)} do not reach another dataset`, async () => {
+      // `new URL` drops these characters, and what is left would climb out of the prefix.
+      const id = await seed({ role: "member", serviceAccess: 1, sandbox: false });
+      const name = `.${char}./.${char}./${SANDBOX_ID}/objects/x.json`;
+      expect(new URL(`https://s3.test/${id}/objects/${name}`).pathname).toBe(
+        `/${SANDBOX_ID}/objects/x.json`,
+      );
+      const res = await signing(id, [name]);
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as Record<string, unknown>).upload_urls).toBeUndefined();
+    });
+  }
 });
 
 describe("POST /datasets, a plain member without service access", () => {
