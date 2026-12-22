@@ -9,7 +9,7 @@
  * write is idempotent, and one of the two finds the row already changed.
  *
  * THE ORDER, and why:
- *  1. {@link problemBeforeStart} and `checkAnnexedFiles`: nothing is changed until the source is known to
+ *  1. {@link problemBeforeStart} and `checkStagedFiles`: nothing is changed until the source is known to
  *     be private, the destination to be free, the policy to have room, the git-annex branch to be one the
  *     new place can be recorded on, and every data file to be as long as its key says and verifiable. From
  *     step 2 on a request cannot be denied any more, so whatever can be known before is asked before, in
@@ -23,8 +23,8 @@
  *
  * A failure after that leaves the row `promoting` and the source complete, and the same approval run again
  * goes on; when what stopped it does not pass by itself (a staged file whose bytes are not its key's, which
- * only the copy shows), a person repairs it first, by the runbook. NOTHING HERE DELETES ANYTHING UNDER `prepublish/`; the staged copy is deleted 14 days later, by
- * something else.
+ * only the copy shows), a person repairs it first, by the runbook. NOTHING HERE DELETES ANYTHING UNDER
+ * `prepublish/`; `staged-cleanup.ts` deletes the staged copy, 14 days later.
  *
  * WHERE A KEY MAY BE SAID. A web approval runs in a public repository's workflow, which prints the answer's
  * words and the request's `last_error`. So those never name a key; it is in the promotion's own row, and
@@ -34,9 +34,7 @@
 import { z } from "zod";
 import {
   type StorageRoot,
-  annexMarkerKey,
   archivesPrefix,
-  objectsPrefix,
   parseStorageLocation,
   promotionRoots,
 } from "../../../shared/storage-location.js";
@@ -62,14 +60,17 @@ import {
   type CopyLimits,
   CopyRun,
   FIRST_CURSOR,
+  type KeptBecause,
+  type KeptFiles,
   type KeptPublic,
   type MultipartCopy,
   type MultipartLedger,
   PROMOTED_FOLDERS,
   PromotionStop,
-  checkAnnexedFiles,
+  checkStagedFiles,
   copyStagedFiles,
   countStagedFiles,
+  hasDataFiles,
   listRange,
   promoteMarker,
   readMarkers,
@@ -82,6 +83,7 @@ import {
   s3OptionsFromEnv,
 } from "./s3.js";
 import {
+  type StoragePolicyAlert,
   alertIfPolicyFull,
   notifyStoragePolicyAlert,
   policyWriteContext,
@@ -291,9 +293,7 @@ async function annexedDataset(
   datasetId: string,
   uuid: string | null,
 ): Promise<AnnexedDataset> {
-  const listed = await listObjectsAfter(run.io, objectsPrefix(run.source), null, 2);
-  const marker = annexMarkerKey(run.source);
-  return { datasetId, uuid, hasObjects: listed.objects.some((o) => o.key !== marker) };
+  return { datasetId, uuid, hasObjects: await hasDataFiles(run.io, run.source) };
 }
 
 /** Why the promotion may not begin, or null; the files themselves are looked at after this. Reads only. */
@@ -521,7 +521,7 @@ export async function promoteForApproval(args: PromotionArgs): Promise<Promotion
       const problem = await problemBeforeStart(args, place.licenseTier, run);
       if (problem) return problem;
       const from = decoded(args.continuation, checkContinuationSchema);
-      const { done, cursor } = await checkAnnexedFiles(
+      const { done, cursor } = await checkStagedFiles(
         run,
         from?.checking === datasetId ? from.cursor : { after: null, objects: 0, bytes: 0 },
       );
@@ -539,9 +539,18 @@ export async function promoteForApproval(args: PromotionArgs): Promise<Promotion
       if (err instanceof PromotionStop) {
         // A push goes by sizes: it sends a file again that has the wrong one, and finds nothing to do for
         // one that has the right one.
-        const first = err.uncheckable
-          ? "Sending it again with nemar dataset push does not help, because it is there in full: a NEMAR administrator has to store it again with a CRC64NVME checksum (section 9 of .context/sts-policy-canary-runbook.md)."
-          : "It has to be sent again first: nemar dataset push, from a clone that has the file.";
+        if (err.needs === "unaddressable") {
+          const why = `${err.reason}. Nothing is lost. Its depositor gives it a key made from its content: git annex migrate --backend=SHA256E on that file, git commit, and nemar dataset push. A NEMAR administrator then finishes it (section 9 of .context/sts-policy-canary-runbook.md).`;
+          return refusal(datasetId, 409, "promotion_file_address", why, err.key);
+        }
+        if (err.needs === "unexpected") {
+          const why = `${err.reason}. A NEMAR administrator has to find out first what it is (section 9 of .context/sts-policy-canary-runbook.md).`;
+          return refusal(datasetId, 409, "promotion_file_name", why, err.key);
+        }
+        const first =
+          err.needs === "checksum"
+            ? "Sending it again with nemar dataset push does not help, because it is there in full: a NEMAR administrator has to store it again with a CRC64NVME checksum (section 9 of .context/sts-policy-canary-runbook.md)."
+            : "It has to be sent again first: nemar dataset push, from a clone that has the file.";
         const why = `${err.reason}. ${first}`;
         return refusal(datasetId, 409, "promotion_file_not_right", why, err.key);
       }
@@ -677,8 +686,8 @@ interface LateProgress {
   kept: KeptPublic;
 }
 
-/** What `late_kept` holds. */
-interface KeptRecord extends KeptPublic {
+/** What the record of kept files holds (`late_kept`, `cleanup_kept`). */
+export interface KeptRecord<Because extends string> extends KeptFiles<Because> {
   /** Whether a mail about exactly these files was delivered. */
   told: boolean;
 }
@@ -709,23 +718,20 @@ export async function runPromotionLateCheck(env: Bindings): Promise<LateCheckRes
   return result;
 }
 
-/** Tell the administrators of files a look kept, unless they were told of these already. What to record. */
-async function reportKept(
+/**
+ * Tell the administrators, by the mail `alert` makes, of staged files that need a person, unless they were
+ * told of these already (`recorded`). What to record.
+ */
+export async function reportKept<Because extends string>(
   env: Bindings,
-  datasetId: string,
-  { count, files }: KeptPublic,
+  { count, files }: KeptFiles<Because>,
   recorded: string | null,
-): Promise<KeptRecord> {
-  console.warn(`${TAG} late check of ${datasetId}: ${count} staged file(s) not settled yet`);
-  const before = recorded === null ? null : (JSON.parse(recorded) as KeptRecord);
+  alert: StoragePolicyAlert,
+): Promise<KeptRecord<Because>> {
+  const before = recorded === null ? null : (JSON.parse(recorded) as KeptRecord<Because>);
   const same = before?.count === count && JSON.stringify(before.files) === JSON.stringify(files);
   if (same && before.told) return before;
-  const delivered = await notifyStoragePolicyAlert(env, {
-    condition: "promotion_late_kept",
-    datasetId,
-    count,
-    files,
-  });
+  const delivered = await notifyStoragePolicyAlert(env, alert);
   return { count, files, told: delivered > 0 };
 }
 
@@ -767,10 +773,19 @@ export async function checkLatePromotions(
       // A minute of margin: the row's clock is D1's and an object's date is S3's.
       const since = Date.parse(`${row.started_at.replace(" ", "T")}Z`) - 60_000;
       const { done, cursor } = await copyStagedFiles(run, from.cursor, { since, kept: from.kept });
-      const kept =
-        done && from.kept.count > 0
-          ? await reportKept(env, row.dataset_id, from.kept, row.late_kept)
-          : null;
+      let kept: KeptRecord<KeptBecause> | null = null;
+      if (done && from.kept.count > 0) {
+        const { count, files } = from.kept;
+        console.warn(
+          `${TAG} late check of ${row.dataset_id}: ${count} staged file(s) not settled yet`,
+        );
+        kept = await reportKept(env, from.kept, row.late_kept, {
+          condition: "promotion_late_kept",
+          datasetId: row.dataset_id,
+          count,
+          files,
+        });
+      }
       const checked = done && kept === null;
       await env.DB.prepare(
         `UPDATE dataset_promotions

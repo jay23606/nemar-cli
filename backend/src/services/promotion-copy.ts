@@ -24,11 +24,12 @@
  * is not published is private and an approval's words end up in a public log.
  */
 
-import { annexKeyFieldSize, parseChunkKey } from "../../../shared/annex-key.js";
+import { annexKeyFieldSize, isAnnexObjectName, parseChunkKey } from "../../../shared/annex-key.js";
 import {
   type StorageRoot,
   annexMarkerKey,
   derivativesPrefix,
+  hasDotSegment,
   objectsPrefix,
   qaPrefix,
   versionPrefix,
@@ -137,20 +138,21 @@ export const FIRST_CURSOR: CopyCursor = {
   bytes: 0,
 };
 
-/**
- * Staged files that only a person can settle, and what they were left with at the public root: `differs`
- * for a public file with other bytes, `missing` for none, when the staged one is dated before the promotion
- * and is not copied.
- */
-export interface KeptPublic {
+/** Staged files that only a person can settle, each with what is wrong with its public one. */
+export interface KeptFiles<Because extends string> {
   count: number;
   /** The first of the staged files in key order, at most {@link KEPT_NAMED}, each as it is now. */
-  files: Array<{ key: string; etag: string; public: KeptBecause }>;
+  files: Array<{ key: string; etag: string; public: Because }>;
 }
 
-export type KeptBecause = "differs" | "missing";
+/**
+ * What the look afterwards keeps: `differs` for a public file with other bytes, `missing` for none, when the
+ * staged one is dated before the promotion and is not copied, and a {@link NameProblem}, whatever is public.
+ */
+export type KeptBecause = "differs" | "missing" | NameProblem;
+export type KeptPublic = KeptFiles<KeptBecause>;
 
-/** How many files a {@link KeptPublic} names. */
+/** How many files a {@link KeptFiles} names. */
 export const KEPT_NAMED = 20;
 
 /**
@@ -164,7 +166,12 @@ export interface LateLook {
   kept: KeptPublic;
 }
 
-function keep(kept: KeptPublic, source: ListedObject, because: KeptBecause): void {
+/** Count a staged file among the kept ones, and name it if it is one of the first. */
+export function keep<Because extends string>(
+  kept: KeptFiles<Because>,
+  source: ListedObject,
+  because: Because,
+): void {
   kept.count += 1;
   kept.files.push({ key: source.key, etag: source.etag, public: because });
   // The same ones whatever order they were settled in, so two looks at one state say the same.
@@ -180,8 +187,11 @@ export class PromotionStop extends Error {
     readonly reason: string,
     readonly retry: boolean,
     cause?: unknown,
-    /** Set when the staged file is as long as its key says, and S3 lacks a checksum to verify it by. */
-    readonly uncheckable = false,
+    /**
+     * What sending the file again cannot repair: `checksum` when it is as long as its key says, and S3 lacks a
+     * checksum to verify it by, or what is wrong with its name.
+     */
+    readonly needs: "checksum" | NameProblem | null = null,
   ) {
     super(reason, { cause });
     this.name = "PromotionStop";
@@ -201,8 +211,8 @@ const asStop = (phase: PromotionStop["phase"], key: string | null, err: unknown)
   );
 };
 
-/** What the copying needs. One per call: it counts the call's requests and time. */
-export class CopyRun {
+/** One call's worth of work between a staged root and its public one: it counts the requests and the time. */
+export class BoundedRun {
   readonly io: S3Io;
   /** Set once this call has done something, so that however short a call is, a run of them ends. */
   moved = false;
@@ -212,12 +222,7 @@ export class CopyRun {
 
   constructor(
     readonly options: PresignedUrlOptions,
-    readonly source: StorageRoot,
-    readonly destination: StorageRoot,
-    readonly ledger: MultipartLedger,
-    readonly limits: CopyLimits,
-    /** Whether the promotion is under way at this moment, so that a public file may be replaced. */
-    readonly promoting: () => Promise<boolean>,
+    readonly bounds: Pick<CopyLimits, "callMs" | "requests">,
   ) {
     this.io = {
       options,
@@ -231,8 +236,23 @@ export class CopyRun {
   get spent(): boolean {
     return (
       this.moved &&
-      (this.requests >= this.limits.requests || Date.now() - this.startedAt >= this.limits.callMs)
+      (this.requests >= this.bounds.requests || Date.now() - this.startedAt >= this.bounds.callMs)
     );
+  }
+}
+
+/** What the copying needs. One per call. */
+export class CopyRun extends BoundedRun {
+  constructor(
+    options: PresignedUrlOptions,
+    readonly source: StorageRoot,
+    readonly destination: StorageRoot,
+    readonly ledger: MultipartLedger,
+    readonly limits: CopyLimits,
+    /** Whether the promotion is under way at this moment, so that a public file may be replaced. */
+    readonly promoting: () => Promise<boolean>,
+  ) {
+    super(options, limits);
   }
 
   /** The destination of a key of the source. */
@@ -272,10 +292,22 @@ export async function listRange(
   }
 }
 
+/** Whether anything but the git-annex marker is stored in the root's `objects/`. */
+export async function hasDataFiles(io: S3Io, root: StorageRoot): Promise<boolean> {
+  const listed = await listObjectsAfter(io, objectsPrefix(root), null, 2);
+  return listed.objects.some((object) => object.key !== annexMarkerKey(root));
+}
+
 // --- What a copy has to show ---------------------------------------------------------------------
 
 const bare = (etag: string) => etag.replace(/^"|"$/g, "");
 const MD5 = /^[0-9a-f]{32}$/;
+
+/** Whether two listed objects have one ETag that is the MD5 of their bytes, which needs no other request. */
+export const sameMd5 = (
+  a: Pick<ListedObject, "etag" | "size">,
+  b: Pick<ListedObject, "etag" | "size">,
+): boolean => a.size === b.size && MD5.test(bare(a.etag)) && bare(a.etag) === bare(b.etag);
 
 const hexOfBase64 = (value: string): string => {
   let hex = "";
@@ -301,7 +333,7 @@ function digestOfKey(annexKey: string): { algorithm: "SHA256" | "MD5"; hex: stri
 }
 
 /** Whether the copy's own bytes match the digest in its key; null when S3 states nothing comparable. */
-function matchesKey(annexKey: string, copy: ObjectFacts): boolean | null {
+export function matchesKey(annexKey: string, copy: ObjectFacts): boolean | null {
   const digest = digestOfKey(annexKey);
   if (digest === null) return null;
   if (digest.algorithm === "SHA256") {
@@ -312,7 +344,7 @@ function matchesKey(annexKey: string, copy: ObjectFacts): boolean | null {
 }
 
 /** Whether two objects have the same bytes; null when S3 states nothing about both that says so. */
-function sameBytes(a: ObjectFacts, b: ObjectFacts): boolean | null {
+export function sameBytes(a: ObjectFacts, b: ObjectFacts): boolean | null {
   if (a.crc64nvme !== null && b.crc64nvme !== null) return a.crc64nvme === b.crc64nvme;
   if (a.sha256 !== null && b.sha256 !== null) return a.sha256 === b.sha256;
   const [x, y] = [bare(a.etag), bare(b.etag)];
@@ -323,7 +355,41 @@ const UNCHECKABLE =
   "S3 holds no checksum of the staged file that its copy can be compared with, so it cannot be verified";
 
 const uncheckable = (source: ListedObject): PromotionStop =>
-  new PromotionStop("objects", source.key, UNCHECKABLE, false, undefined, true);
+  new PromotionStop("objects", source.key, UNCHECKABLE, false, undefined, "checksum");
+
+/**
+ * What is wrong with a staged file's name, or null. Such a file is never put into a request: not copied, not
+ * locked, not deleted, and not asked for.
+ *
+ * `unaddressable`: it is a git-annex key with a segment that a URL would resolve, as an address with `/../` in
+ * it gives one. No request can name it, and IT MAY BE A DATA FILE of the dataset, so nobody is told to remove
+ * it: its depositor gives the file another key. `unexpected`: it is no name that NEMAR or git-annex stores a
+ * file under.
+ */
+export type NameProblem = "unaddressable" | "unexpected";
+
+export function nameProblem(source: StorageRoot, key: string): NameProblem | null {
+  if (!key.startsWith(source)) return "unexpected";
+  const objects = objectsPrefix(source);
+  const dots = hasDotSegment(key);
+  if (!key.startsWith(objects)) return dots ? "unexpected" : null;
+  if (key === annexMarkerKey(source)) return null;
+  if (!isAnnexObjectName(key.slice(objects.length))) return "unexpected";
+  return dots ? "unaddressable" : null;
+}
+
+/** The folder a staged file is in, for a stop's `phase`; the first one for a key of none of them. */
+const folderOf = (source: StorageRoot, key: string): PromotedFolder =>
+  PROMOTED_FOLDERS.find((folder) => key.startsWith(folder.prefix(source)))?.name ?? "objects";
+
+const NAME_REASONS: Record<NameProblem, string> = {
+  unaddressable:
+    "a data file is stored under a git-annex key with . or .. in place of a folder, as the web address it came from has it, and no request can name such a file",
+  unexpected: "a staged file has a name that NEMAR stores no file under",
+};
+
+const misnamed = (source: StorageRoot, key: string, problem: NameProblem): PromotionStop =>
+  new PromotionStop(folderOf(source, key), key, NAME_REASONS[problem], false, undefined, problem);
 
 /** What became of one object: `held` was right already, `copied` is now, `changed` has to be looked at again. */
 type Settled = "held" | "copied" | "changed";
@@ -579,7 +645,7 @@ async function settleOther(
   }
   const destination = run.to(source.key);
   if (present?.size === source.size) {
-    if (MD5.test(bare(source.etag)) && source.etag === present.etag) return "held";
+    if (sameMd5(source, present)) return "held";
     const copy = await headObject(run.io, destination);
     const original = await headObject(run.io, source.key);
     if (copy !== null && original !== null && copy.size === original.size) {
@@ -665,7 +731,7 @@ export async function promoteMarker(run: CopyRun): Promise<string | null> {
 
 // --- Before the first copy ----------------------------------------------------------------------------
 
-/** How far {@link checkAnnexedFiles} got, and what it has looked at. */
+/** How far {@link checkStagedFiles} got, and how many data files it has looked at. */
 export interface CheckCursor {
   after: string | null;
   objects: number;
@@ -673,12 +739,13 @@ export interface CheckCursor {
 }
 
 /**
- * Look at every staged file under `objects/` for what no copy could pass: another size than its key says,
- * or nothing its copy could be verified against. It asks for one listing a thousand files, and S3 for each
+ * Look at every staged file, in every folder, for a {@link NameProblem}, and at each one
+ * under `objects/` for what no copy could pass: another size than its key says, or nothing its copy could be
+ * verified against. It asks for one listing a thousand files, and S3 for each
  * file whose key does not answer for its bytes. Goes on from `cursor` until all are seen (`done`) or this
  * call is spent; throws a {@link PromotionStop} at the first that is not right. It writes nothing.
  */
-export async function checkAnnexedFiles(
+export async function checkStagedFiles(
   run: CopyRun,
   cursor: CheckCursor,
 ): Promise<{ done: boolean; cursor: CheckCursor }> {
@@ -687,7 +754,7 @@ export async function checkAnnexedFiles(
   const at = { ...cursor };
   for (;;) {
     if (run.spent) return { done: false, cursor: at };
-    const page = await listObjectsAfter(run.io, prefix, at.after);
+    const page = await listObjectsAfter(run.io, run.source, at.after);
     for (let next = 0; next < page.objects.length; ) {
       if (run.spent) return { done: false, cursor: at };
       run.moved = true;
@@ -695,7 +762,9 @@ export async function checkAnnexedFiles(
       for (; next < page.objects.length && ask.length < run.limits.inFlight; next++) {
         const source = page.objects[next] as ListedObject;
         at.after = source.key;
-        if (source.key === marker) continue;
+        const problem = nameProblem(run.source, source.key);
+        if (problem !== null) throw misnamed(run.source, source.key, problem);
+        if (source.key === marker || !source.key.startsWith(prefix)) continue;
         const annexKey = source.key.slice(prefix.length);
         const wrong = wrongSize(annexKey, source);
         if (wrong !== null) throw new PromotionStop("objects", source.key, wrong, false);
@@ -725,7 +794,8 @@ export async function checkAnnexedFiles(
  * missing at the public root, has another size there, or was written since. In the other folders it copies
  * only a file that was written since and has no public one: a public file is never replaced, and an older
  * file without a public one may have been deleted on purpose. `late.kept` then holds what a person has to
- * settle: a staged file written since whose public one has other bytes, and an older one that has none.
+ * settle: a staged file written since whose public one has other bytes, an older one that has none, and any
+ * with a {@link NameProblem}, which is not even asked for.
  * `archives/` is not among the folders, so what stays behind there by design is never held against it.
  */
 export async function copyStagedFiles(
@@ -780,6 +850,13 @@ async function copyFolder(
 
     const settle = async (source: ListedObject): Promise<Settled | "paused"> => {
       run.moved = true;
+      const problem = nameProblem(run.source, source.key);
+      if (problem !== null) {
+        // Written since the check. The look afterwards goes on with the others, and a person settles this.
+        if (late === null) throw misnamed(run.source, source.key, problem);
+        keep(late.kept, source, problem);
+        return "held";
+      }
       if (source.key === marker) return "held";
       const present = there.get(source.key.slice(run.source.length));
       if (folder.name !== "objects") return settleOther(run, folder.name, source, present, late);

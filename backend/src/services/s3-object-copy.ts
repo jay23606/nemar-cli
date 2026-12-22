@@ -27,6 +27,7 @@
 import { unescapeXml } from "../lib/escape.js";
 import {
   type PresignedUrlOptions,
+  UnaddressableKeyError,
   bucketOrigin,
   createS3Client,
   encodeKeyPath,
@@ -87,7 +88,15 @@ async function send(
   init: SendInit,
 ): Promise<{ response: Response; text: string }> {
   const query = init.query ? `?${new URLSearchParams(init.query).toString()}` : "";
-  const url = `${bucketOrigin(io.options)}/${init.key === undefined ? "" : encodeKeyPath(init.key)}${query}`;
+  const path = `/${init.key === undefined ? "" : encodeKeyPath(init.key)}`;
+  const url = `${bucketOrigin(io.options)}${path}${query}`;
+  // Asked again of the whole address, as the signer and `fetch` will read it.
+  if (
+    new URL(url).pathname !==
+    `${new URL(bucketOrigin(io.options)).pathname.replace(/\/$/, "")}${path}`
+  ) {
+    throw new UnaddressableKeyError();
+  }
   const aws = createS3Client(io.options);
   for (let attempt = 1; ; attempt++) {
     let problem: string;
@@ -409,10 +418,11 @@ export async function completeMultipartCopy(
 }
 
 /**
- * Take the copy with this ETag out of sight, and leave alone what somebody else has put in its place. On
- * this versioned bucket that adds a delete marker and removes no version.
+ * Take the object with this ETag out of sight, and leave alone what somebody else has put in its place. On
+ * this versioned bucket that adds a delete marker and removes no version. False when no object with this
+ * ETag was there.
  */
-export async function hideObject(io: S3Io, key: string, etag: string): Promise<void> {
+export async function hideObject(io: S3Io, key: string, etag: string): Promise<boolean> {
   const { response, text } = await send(io, "deleting a copy", {
     method: "DELETE",
     key,
@@ -421,4 +431,5 @@ export async function hideObject(io: S3Io, key: string, etag: string): Promise<v
   if (!response.ok && response.status !== 404 && response.status !== 412) {
     throw new S3CopyError("failed", `deleting a copy: HTTP ${response.status}${codeOf(text)}`);
   }
+  return response.ok;
 }

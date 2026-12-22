@@ -87,6 +87,13 @@ Compaction has bought time twice and cannot fix this, because the policy still g
   The prefix is proven private, the destination holds nothing but what an earlier run copied (another git-annex marker included), the staged storage holds no folder a promotion does not know, the policy has room where an entry is needed, and origin's git-annex branch is one the new place can be recorded on.
   Then every data file is looked at: it has the size its key declares, and S3 states a checksum its copy can be compared with.
   A large dataset takes several calls for that, and each leaves the row `prepublish` and the request deniable.
+- **A staged file under a name nobody stores a file under is refused**, by name, before the row changes and in every folder.
+  S3 takes a name as it is written, and a request's path is resolved first, so a name with `.` or `..` in place of a folder is never put into a request: not for a copy, a lock, a delete or a look.
+  Under `objects/` a name has to be a git-annex key, a chunk of one, or the marker.
+  A key may have slashes in it: a WORM key has the file's folders, a URL or VURL key the web address, empty segments included, and an external backend's whatever its program answers.
+  A key of a digest has none (measured with git-annex 10.20261215).
+- **A git-annex key with a `.` or `..` for a folder has its own answer**, because it may be a data file and its only copy: the depositor gives the file a SHA256E key (`git annex migrate`) and pushes, and nobody is told to remove it.
+  One that arrives later stops the promotion, or is kept and reported by the daily look.
 - **One defect shows only in the copy: a staged file whose bytes are not its key's.**
   S3 computes the checksum while it copies.
   The bad copy is deleted, the row stays `promoting`, and the approval says that approving again does not help before a person has repaired it.
@@ -122,6 +129,35 @@ Compaction has bought time twice and cannot fix this, because the policy still g
 - **No file name of an unpublished dataset goes to a public log.**
   A web approval runs in a public repository's workflow, so the approval's words and `last_error` never name a file.
   `publish status` does, to those who may see the dataset.
+
+## How a staged copy is deleted (phase 5a)
+
+- **Two questions, asked anew before each group of files.**
+  Of the dataset: the row is `public`, the promotion finished 14 days ago, the daily look for late files is done and kept nothing, and origin's git-annex branch names the public root.
+  Of each file: its public counterpart answers for it.
+  When the branch names the staged place again, the public one is recorded, the administrators are told, and nothing is deleted that day.
+- **What answers for a file.**
+  For a data file, a public one with the archival lock and a checksum that S3 states: the digest in its key, or the staged file's.
+  A promotion copies nothing it cannot compare, so a data file that cannot be compared stays.
+  For any other file, the same size and the same bytes, or a public file written after both the promotion's end and the staged one, because a publication writes some of them anew.
+  A staged file that is the newer of the two stays, whatever the public one's date: something wrote it that no promotion saw.
+  Where S3 states nothing to compare, a public file that is newer than the staged one counts, as it does during a promotion.
+  An `archives/` zip needs none, because a promotion never copies one; anything there but a zip of a version stays.
+  A deleted public file is no counterpart, and the public files are listed again for each group of 50 just before it is judged.
+  A staged file that changes meanwhile is neither deleted nor reported; the next run sees it as it is then.
+- **What nothing answers for stays**, is named to the administrators once, and keeps the end from being recorded (runbook section 13).
+- **A plain delete, of the object that was listed.**
+  The version stays until the lifecycle rule on `prepublish/` expires it, 30 days later (runbook section 11).
+  `source_deleted_at` is set when a listing of the staged root was answered and names nothing.
+- **`PREPUBLISH_CLEANUP_ENABLED` is the owner's.**
+  Without it the job makes the same checks, writes only its own record, and says what it would delete.
+- **The early end is a local script**, `scripts/prepublish-purge.ts`, run by the owner, because the Worker may not delete a version.
+  It asks the same questions by the same code, but for the 14 days, and one file that nothing answers for refuses the whole run.
+  A name with a dot segment that a person has hidden goes too: the delete names its keys in the request's body, where they are not resolved, and takes such a one only when it begins with this dataset's staged root as written and its latest version is a delete marker.
+  It deletes by version id only what was listed before the files were checked, checks each group of 50 files again right before its versions go, stops there when a public file has changed, and calls it done only when a version listing shows none.
+- After the end nothing looks at the dataset's git-annex branch any more.
+  An old clone that pushes the staged place after that sends new clones to a place that is empty.
+  Only a CLI from before 0.10.80, or git-annex by hand, can do that, and an administrator then has to record the public place again.
 
 ## Consequences
 

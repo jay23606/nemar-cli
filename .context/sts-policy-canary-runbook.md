@@ -496,6 +496,71 @@ nemar dataset publish status <id>
 The file is named as `prepublish/<id>/objects/<key>`.
 Do not put that name, or this output, into a public issue: the dataset is not published.
 
+### A staged file whose name no request can carry, or that is no name NEMAR uses
+
+`publish status` names the file while the dataset is `promoting`; before that, the approval at a terminal does.
+Until it is settled nothing asks S3 about it: it is not copied, locked or deleted.
+
+**It may be the only stored copy of a data file. Hide nothing before you know what it is.**
+git-annex names most files by a digest, but a file added from the web by its address (`git annex addurl`), and such an address may have a `.` or `..` in place of a folder.
+In a fresh clone of the dataset, with its `git-annex` branch:
+
+```bash
+KEY='<the name after prepublish/<id>/objects/, exactly as it is given>'
+git annex find --include='*' --format='${file}\t${key}\n' | grep -F -- "$KEY"
+git annex whereis --key="$KEY"
+```
+
+What the first command prints names each file of the dataset that has this key now.
+The second prints a line for each place that has the content, now or in an older version of the dataset.
+**If either names something, it is a data file**: go on with "It is a data file".
+If neither does, that is not yet proof, because somebody may have uploaded it and not pushed the `git-annex` branch: ask the depositor.
+
+#### It is a data file
+
+The approval says so itself when the name is a git-annex key ("no request can name such a file").
+Its depositor gives the file a key made from its content, in a clone that has the content (`git annex get <file>` first):
+
+```bash
+git annex migrate --backend=SHA256E <file>
+git commit -m "Name <file> by its content"
+nemar dataset push
+```
+
+Then, with an administrator's credentials, see that the content is stored under the new key, which `git annex find` prints for that file now, and that it has the file's size:
+
+```bash
+aws s3api head-object --bucket nemar --key "prepublish/<id>/objects/<the new key>" --query ContentLength
+```
+
+Only when that answers with the right size, and the first command above names no file any more, is the old object of no use to the current version of the dataset.
+An older version of it in the git history still names the old key; ask the depositor whether that matters before you go on.
+Then hide it as below.
+While the dataset is `promoting` its uploads are closed, so the depositor cannot push: take it to the owner.
+
+#### It is not a data file
+
+When both commands name nothing and the depositor does not know it, or when it is not under `objects/` at all, find out what wrote it, so that it does not come again.
+Then hide it.
+
+#### Hiding it
+
+**Never put such a name into a command that takes `--key`, or into an address**: many programs resolve the dots, and the command then reaches another file.
+`delete-objects` takes names in the request's body, where they stay as they are written.
+Write the file by copying the name from the listing, check it, and only then send it.
+Without a version id this only adds a delete marker, and the content stays as an old version for 30 days:
+
+```bash
+aws s3api list-objects-v2 --bucket nemar --prefix "prepublish/<id>/" --query 'Contents[].Key' --output json > /path/to/scratch/staged-names.json
+jq '{Objects: [{Key: "<the whole name, exactly as listed>"}]}' -n > /path/to/scratch/one-name.json
+jq --slurpfile names /path/to/scratch/staged-names.json '.Objects[].Key as $k | $names[0] | index($k) != null' /path/to/scratch/one-name.json
+aws s3api delete-objects --bucket nemar --delete file:///path/to/scratch/one-name.json
+```
+
+Expected: `true`, then an answer that names exactly this key under `Deleted` and has no `Errors`.
+Then approve again (with `--resume` when the dataset is `promoting`).
+The early end of section 14 removes the hidden version with the others.
+
 ### The copy's checksum is not the one in the file's key
 
 The staged object is not the file its name says it is, or, much less likely, Amazon's copy went wrong.
@@ -555,11 +620,13 @@ Then approve again with `--resume`.
 ## 10. Staged files that need a decision after a publication
 
 The mail "staged files of ... need a decision after its publication" is sent once for the same files.
-It is about files outside `objects/`, in one of two cases:
+It is about files in one of three cases, the first two outside `objects/`:
 
 - **The public file has other content.** The staged one was written after the promotion had begun, and usually the publication has made the public one anew.
 - **The public file is missing.** The staged one is dated before the promotion.
   Either the public one was deleted on purpose since, or the staged one landed after the promotion had listed the files: Amazon dates an object uploaded in parts from the start of its upload.
+- **No request can name the file, or NEMAR stores no file under such a name.**
+  It may be a data file: do as section 9 says, and do not use the commands below for it.
 
 Nothing was changed.
 The staged copy of the dataset is not deleted until each such file is settled; `dataset_promotions.late_kept` holds the list.
@@ -604,3 +671,169 @@ aws s3 cp "s3://nemar/prepublish/<id>/<file>" "s3://nemar/<id>/<file>" --copy-pr
 
 Either way the next daily look finds nothing to report and finishes.
 The commands of sections 9 and 10 were not run against Amazon when this was written.
+
+## 11. The lifecycle rule on `prepublish/` (ADR 0194, #3323)
+
+Everything the Worker deletes under `prepublish/` leaves its version behind.
+This rule removes a version 30 days after it stopped being the current one, and then the delete marker that is left alone.
+It is about that prefix only, and it never touches a current object.
+**No rule of this bucket may carry an `Expiration` with days or a date**, which would delete current objects.
+
+`put-bucket-lifecycle-configuration` replaces the whole configuration.
+So the rule is merged into the live one, and what is written back is the live one plus this rule and nothing else.
+With an administrator's credentials, from the root of a checkout, first with `BUCKET=nemar-dev`, then with `BUCKET=nemar`:
+
+```bash
+BUCKET=nemar-dev
+cd /path/to/scratch
+aws s3api get-bucket-lifecycle-configuration --bucket "$BUCKET" > lifecycle-live.json
+jq --slurpfile new <checkout>/scripts/s3-lifecycle-prepublish.json \
+  '{Rules: ([.Rules[] | select(.ID != $new[0].Rules[0].ID)] + $new[0].Rules)}' \
+  lifecycle-live.json > lifecycle-merged.json
+diff <(jq -S .Rules lifecycle-live.json) <(jq -S .Rules lifecycle-merged.json)
+jq '[.Rules[].Expiration // {} | select(has("Days") or has("Date"))] | length' lifecycle-merged.json
+```
+
+Expected: the difference is the one rule `expire-noncurrent-prepublish-versions` and nothing removed, then `0`.
+If the first command fails with the code `NoSuchLifecycleConfiguration`, the bucket has no rule at all: write `{"Rules": []}` into `lifecycle-live.json` and go on.
+**If it fails with anything else, stop**: an error is not an empty configuration.
+If the difference removes or changes any other rule, or the count is not `0`, stop.
+
+```bash
+aws s3api put-bucket-lifecycle-configuration --bucket "$BUCKET" \
+  --transition-default-minimum-object-size "$(jq -r '.TransitionDefaultMinimumObjectSize // "all_storage_classes_128K"' lifecycle-live.json)" \
+  --lifecycle-configuration file://lifecycle-merged.json
+aws s3api get-bucket-lifecycle-configuration --bucket "$BUCKET" > lifecycle-after.json
+diff <(jq -S '.Rules | sort_by(.ID)' lifecycle-merged.json) <(jq -S '.Rules | sort_by(.ID)' lifecycle-after.json) && echo same
+```
+
+Expected: `same`.
+If it is not, write the live configuration back from `lifecycle-live.json` (its `Rules` only, as above; `delete-bucket-lifecycle` when there was none) and report it.
+Keep `lifecycle-live.json`.
+
+## 12. Before `PREPUBLISH_CLEANUP_ENABLED` is turned on
+
+The daily job `staged-copy-cleanup` takes up each dataset 14 days after its promotion.
+With the switch off it makes every check and deletes nothing.
+
+1. Section 11 is done in production.
+   Without the rule the job deletes just the same, and the versions stay for good and are paid for.
+2. Read what it would delete, some days after the first promoted dataset is 14 days old:
+
+   ```bash
+   cd backend
+   bunx cfman wrangler --account sccn d1 execute nemar-db --remote -c wrangler-sccn.toml --command \
+     "SELECT dataset_id, finished_at, json_extract(cleanup_counted, '$.files') AS files, json_extract(cleanup_counted, '$.bytes') AS bytes, json_extract(cleanup_counted, '$.kept.count') AS kept FROM dataset_promotions WHERE cleanup_counted IS NOT NULL"
+   ```
+
+   Expected: for each dataset the number of its staged files, and `kept` 0.
+   Compare the number of one dataset with S3:
+
+   ```bash
+   aws s3api list-objects-v2 --bucket nemar --prefix "prepublish/<id>/" --query 'length(Contents)'
+   ```
+
+   Where `kept` is not 0, `cleanup_counted` names the files; settle them by section 13 first.
+   A dataset that is due and has no `cleanup_counted` was not gone through yet, or could not be: see the Worker's log for `[staged-cleanup]`.
+3. The switch is a line in `[vars]` of `backend/wrangler-sccn.toml`, in a reviewed pull request that edits `backend/test/prepublish-switch-flag.test.ts`.
+4. The day after the first run with the switch on, take one dataset with a `source_deleted_at`, get one of its files from a fresh clone, and see that nothing is current under its staged root:
+
+   ```bash
+   nemar dataset clone <id> /path/to/scratch/fresh && cd /path/to/scratch/fresh && git annex get <one file>
+   aws s3api list-objects-v2 --bucket nemar --prefix "prepublish/<id>/" --query 'Contents'
+   ```
+
+   Expected: the file, and `null`.
+   If the file does not come, turn the switch off and undo the delete: within 30 days the versions are all there, and removing a delete marker brings a file back.
+
+A run makes about 1,000 requests to S3, so it goes through some hundred data files a day, and more of the others.
+A dataset with many thousand files takes weeks; that costs its storage and nothing else.
+
+## 13. Staged files that are kept after the grace period
+
+The mail "staged files of ... are kept after its grace period" is sent once for the same files; `dataset_promotions.cleanup_kept` holds the list.
+They were not deleted, and the rest of the staged copy was.
+All commands need an administrator's credentials.
+What to do depends on what the mail says of the public file:
+
+- **It is missing**, or **it has other content**.
+  For a file outside `objects/`, decide as in section 10, with the same commands.
+  For a file under `objects/` something is wrong with published data: a public data file is locked and never changes.
+  Look at its history first, and bring it to the owner before anything is deleted:
+
+  ```bash
+  aws s3api list-object-versions --bucket nemar --prefix "<id>/objects/<key>" \
+    --query '{Versions: Versions[].[VersionId,LastModified,Size,ETag], Deleted: DeleteMarkers[].[VersionId,LastModified]}'
+  ```
+
+- **It does not carry the archival lock.**
+  The publication did not reach its lock step, or lost it: see `nemar dataset publish status <id>` and approve again with `--resume`, or lock the dataset with `nemar admin dataset s3 lock <id>`.
+- **Nothing Amazon states shows that it is the right one.**
+  Compare the two yourself, by the digest in the key (section 9) or with `cmp`.
+  When they are the same, delete the staged one by the command of section 10.
+
+- **No request can name the file, or NEMAR stores no file under such a name.**
+  Nothing was asked about it or done to it, and under `objects/` it may be a data file: do as section 9 says.
+  Under `archives/` it is anything but a dataset's zip of a version.
+
+The next daily run looks again and goes on by itself.
+
+## 14. Ending the grace period of one dataset early
+
+Only for a scrub, or when a staged copy must not exist for another reason.
+It cannot be undone: every version and every delete marker under `prepublish/<id>/` goes, by version id.
+A clone that has not yet fetched the new place loses its source for the data files until its next `nemar dataset get`.
+Not before two hours after the publication, because the look for late files has to be done first.
+
+The role `nemar-ops-cleanup` needs, on `arn:aws:s3:::nemar/prepublish/*`: `s3:GetObject`, `s3:DeleteObjectVersion`;
+on `arn:aws:s3:::nemar/*`: `s3:GetObject`, `s3:GetObjectRetention`;
+on the bucket: `s3:ListBucket`, `s3:ListBucketVersions`.
+It must **not** have `s3:BypassGovernanceRetention`.
+Without `s3:GetObjectRetention` S3 leaves the lock out of its answer, and the script refuses every data file as `unlocked`.
+Check it before the first use:
+
+```bash
+aws iam simulate-principal-policy --policy-source-arn <the role's ARN> \
+  --action-names s3:GetObject s3:DeleteObjectVersion s3:BypassGovernanceRetention \
+  --resource-arns 'arn:aws:s3:::nemar/prepublish/nm099999/objects/x' \
+  --query 'EvaluationResults[].[EvalActionName,EvalDecision]' --output text
+```
+
+Expected: `allowed`, `allowed`, and not `allowed` for the last.
+
+From the root of a checkout, with that role as the `aws` command's own credentials and `gh` signed in:
+
+```bash
+bun run scripts/prepublish-purge.ts <id>
+bun run scripts/prepublish-purge.ts <id> --execute
+```
+
+The first only reads; it checks every file.
+The second checks every file again before it deletes anything, and then once more in groups of 50, each group right before its own versions are deleted.
+What remains is the time one group takes, some seconds: a public file that is deleted in just that time still loses its staged copy, and here for good.
+The dataset's row and its git-annex branch are read before the first delete and not again.
+So do it when nobody works on the published dataset.
+Expected: that the dataset is published and its clones are sent to `<id>/`, the number of staged files, each with a public one that answers for it, and the versions and bytes that would go.
+The second ends with `Done: nothing is left under prepublish/<id>/, no version and no delete marker.`
+Only that line means that it is done.
+
+| What it says | What to do |
+| --- | --- |
+| `Refused`, with the row's place | the dataset is not published: `prepublish/<id>/` is the dataset itself. Do nothing |
+| `Refused`, late files | wait for the next daily look, or settle what it kept (section 10) |
+| `Refused`, the git-annex branch | an old clone wrote the staged place back; with `--execute` it is corrected, and the run after that goes on |
+| `Refused`, staged files without a public one | it names them, and deleted nothing: section 13. One it calls `unaddressable` or `unexpected` goes with the others once section 9 is done with it and it is hidden |
+| `Not deleted: ...:access-denied` | the role lacks `s3:DeleteObjectVersion`, or something under `prepublish/` is locked, which nothing should be: bring it to the owner |
+| `STOPPED PARTWAY` | a public file went or changed while it ran, and it is named; what was deleted before that had public files that answered for it. Settle it by section 13 and start again |
+| `NOT DONE` | something is left, or arrived meanwhile: start it again |
+
+A multipart upload that was begun and never finished is not in a version listing.
+Nobody can read it, and the bucket's own rule ends it after 7 days; for a scrub, list them too and expect `null`:
+
+```bash
+aws s3api list-multipart-uploads --bucket nemar --prefix "prepublish/<id>/" --query 'Uploads'
+```
+
+The daily job records the end of this dataset by itself, 14 days after its publication.
+`--dev` does the same on `nemar-dev` with the dev database; rehearse it there first.
+No command of sections 11 to 14 was run against Amazon when this was written.

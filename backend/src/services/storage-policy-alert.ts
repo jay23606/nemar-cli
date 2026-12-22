@@ -1,7 +1,7 @@
 /**
  * Admin alerts about the shared S3 bucket policy (#2497, ADR 0145).
  *
- * Ten conditions, each logged with a stable tag every time and mailed to
+ * Thirteen conditions, each logged with a stable tag every time and mailed to
  * the admins at most once a day:
  *
  *  - `near_cap`: a policy write left it above 80% of AWS's 20,480-byte cap,
@@ -27,7 +27,12 @@
  *  - `promotion_late_failed`: the look at a promoted dataset's staged storage, for a
  *    file that arrived after its promotion had listed it, failed (keyed per dataset);
  *  - `promotion_late_kept`: that look found a staged file whose public one has other bytes,
- *    or an older one that has none, and left both as they are (keyed per dataset). `promotion.ts` sends it once for the same files.
+ *    or an older one that has none, and left both as they are (keyed per dataset). `promotion.ts` sends it once for the same files;
+ *  - `staged_copy_kept`: the job that deletes a promoted dataset's staged copy left files whose public
+ *    counterpart does not answer for them (keyed per dataset), sent once for the same files as well;
+ *  - `staged_copy_moved_back`: that job found the staged place on a dataset's git-annex branch again, and
+ *    recorded the public one (keyed per dataset);
+ *  - `staged_copy_failed`: it could not go through a dataset's staged copy (keyed per dataset).
  *
  * Each condition has its own daily key, so one never silences another.
  *
@@ -82,12 +87,46 @@ export type StoragePolicyAlert =
       condition: "promotion_late_kept";
       datasetId: string;
       count: number;
-      files: ReadonlyArray<{ key: string; public: "differs" | "missing" }>;
-    };
+      files: ReadonlyArray<{
+        key: string;
+        public: "differs" | "missing" | "unaddressable" | "unexpected";
+      }>;
+    }
+  | {
+      condition: "staged_copy_kept";
+      datasetId: string;
+      count: number;
+      files: ReadonlyArray<{
+        key: string;
+        public: "missing" | "differs" | "unlocked" | "unverified" | "unaddressable" | "unexpected";
+      }>;
+    }
+  | { condition: "staged_copy_moved_back"; datasetId: string }
+  | { condition: "staged_copy_failed"; datasetId: string; reason: string };
+
+/** The conditions that are about one dataset, each mailed for each. */
+const PER_DATASET: ReadonlySet<StoragePolicyAlert["condition"]> = new Set([
+  "rollback_incomplete",
+  "promotion_late_failed",
+  "promotion_late_kept",
+  "staged_copy_kept",
+  "staged_copy_moved_back",
+  "staged_copy_failed",
+]);
+
+/** Why a staged file stays, as the mail says it. */
+const KEPT_WORDS = {
+  missing: "The public file is missing",
+  differs: "The public file has other content",
+  unlocked: "The public file does not carry the archival lock",
+  unverified: "Nothing Amazon states shows that the public file is the right one",
+  unaddressable:
+    "No request can name this file, because its git-annex key has . or .. in place of a folder. It may be a data file of the dataset: do not remove it",
+  unexpected: "NEMAR stores no file under such a name, so nothing was asked or done about it",
+} as const;
 
 function alertKey(alert: StoragePolicyAlert): string {
-  if (alert.condition === "rollback_incomplete") return `rollback_incomplete:${alert.datasetId}`;
-  if (alert.condition === "promotion_late_failed" || alert.condition === "promotion_late_kept") {
+  if (PER_DATASET.has(alert.condition) && "datasetId" in alert) {
     return `${alert.condition}:${alert.datasetId}`;
   }
   if (alert.condition === "near_cap" && isEscalated(alert.bytes, alert.capBytes)) {
@@ -180,9 +219,13 @@ function describe(alert: StoragePolicyAlert): {
         ],
       };
     case "promotion_late_kept": {
-      const named = (which: "differs" | "missing") =>
+      const named = (which: "differs" | "missing" | "unaddressable" | "unexpected") =>
         alert.files.filter((file) => file.public === which).map((file) => file.key);
       const [differs, missing] = [named("differs"), named("missing")];
+      const misnamed = (["unaddressable", "unexpected"] as const).flatMap((why) => {
+        const keys = named(why);
+        return keys.length === 0 ? [] : [`${KEPT_WORDS[why]}: ${keys.join(", ")}.`];
+      });
       return {
         subject: `[NEMAR] ALERT: staged files of ${alert.datasetId} need a decision after its publication`,
         headline: `${alert.count} staged file(s) of ${alert.datasetId} do not agree with its public files`,
@@ -197,6 +240,7 @@ function describe(alert: StoragePolicyAlert): {
             : [
                 `The public file is missing: ${missing.join(", ")}. If it was deleted on purpose, delete the staged one too; if not, the staged one landed too late to be published, and has to be copied to the public place.`,
               ]),
+          ...misnamed,
           ...(alert.count > alert.files.length
             ? [`${alert.count - alert.files.length} more are not named here.`]
             : []),
@@ -205,6 +249,42 @@ function describe(alert: StoragePolicyAlert): {
         ],
       };
     }
+    case "staged_copy_kept":
+      return {
+        subject: `[NEMAR] ALERT: staged files of ${alert.datasetId} are kept after its grace period`,
+        headline: `${alert.count} staged file(s) of ${alert.datasetId} have no public file that answers for them`,
+        lines: [
+          ...(
+            ["missing", "differs", "unlocked", "unverified", "unaddressable", "unexpected"] as const
+          ).flatMap((why) => {
+            const keys = alert.files.filter((f) => f.public === why).map((f) => f.key);
+            return keys.length === 0 ? [] : [`${KEPT_WORDS[why]}: ${keys.join(", ")}.`];
+          }),
+          ...(alert.count > alert.files.length
+            ? [`${alert.count - alert.files.length} more are not named here.`]
+            : []),
+          "These files were not deleted; the rest of the staged copy was. The job looks at them again every day and goes on by itself once each is settled. Section 13 of .context/sts-policy-canary-runbook.md says how.",
+          "This mail is sent once for these files.",
+        ],
+      };
+    case "staged_copy_moved_back":
+      return {
+        subject: `[NEMAR] The git-annex branch of ${alert.datasetId} named its staged storage again`,
+        headline: `A push sent clones of ${alert.datasetId} back to its staged storage, and it was corrected`,
+        lines: [
+          "An older CLI, or git-annex by hand, had written the place from before the publication to the dataset's git-annex branch. The public place is recorded there again.",
+          "Its staged copy was not deleted today; the next daily run goes on. If this mail comes again, somebody still pushes from such a clone: they have to update the CLI and run nemar dataset get in it once.",
+        ],
+      };
+    case "staged_copy_failed":
+      return {
+        subject: `[NEMAR] ALERT: the staged copy of ${alert.datasetId} could not be cleaned up`,
+        headline: `The delete of the staged copy of ${alert.datasetId} stopped`,
+        lines: [
+          `What stopped it: ${alert.reason}.`,
+          "Every file deleted before that had a public file that answers for it. The job tries again tomorrow.",
+        ],
+      };
     case "rollback_incomplete":
       return {
         subject: `[NEMAR] ALERT: incomplete rollback of ${alert.datasetId}`,
