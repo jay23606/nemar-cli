@@ -1,7 +1,7 @@
 /**
  * Admin alerts about the shared S3 bucket policy (#2497, ADR 0145).
  *
- * Sixteen conditions, each logged with a stable tag every time and mailed to
+ * Eighteen conditions, each logged with a stable tag every time and mailed to
  * the admins at most once a day:
  *
  *  - `near_cap`: a policy write left it above 80% of AWS's 20,480-byte cap,
@@ -10,6 +10,9 @@
  *    not fit;
  *  - `publication_full`: a publication approval was refused because making the
  *    dataset public would exceed the cap (#3187);
+ *  - `direct_publication_full`: a publication without an approval (the administrator's
+ *    direct publish, a withdrawn dataset put back) was refused because the policy has no
+ *    room for it, or none to take it back (#3318);
  *  - `rollback_incomplete`: a creation whose carve-out failed could not be
  *    rolled back completely (keyed per dataset, so each leftover is mailed);
  *  - `derivatives_closed`: a write put the closed derivative entry in place
@@ -39,7 +42,9 @@
  *    their entries, and which could be put back; or it could not be read back, so that nobody knows whether it
  *    did (keyed by the datasets and the outcome);
  *  - `old_place_recorded`: the git-annex branch of a dataset that moved to `prepublish/` names its old place
- *    again (keyed per dataset). Nothing repairs it but the administrator's command.
+ *    again (keyed per dataset). Nothing repairs it but the administrator's command;
+ *  - `dataset_entry_missing`: upload access to a private dataset at its public root was refused because the
+ *    policy has no entry for it (keyed per dataset). A policy that could not be read is not this.
  *
  * Each condition has its own daily key, so one never silences another.
  *
@@ -84,6 +89,7 @@ export type StoragePolicyAlert =
   | { condition: "near_cap"; bytes: number; capBytes: number }
   | { condition: "full"; bytes: number; capBytes: number }
   | { condition: "publication_full"; bytes: number; capBytes: number }
+  | { condition: "direct_publication_full"; bytes: number; capBytes: number }
   | { condition: "rollback_incomplete"; datasetId: string; leftovers: string[] }
   | { condition: "derivatives_closed"; bytes: number; exactBytes: number; capBytes: number }
   | { condition: "derivatives_full"; bytes: number; capBytes: number }
@@ -112,7 +118,8 @@ export type StoragePolicyAlert =
   | { condition: "staged_copy_failed"; datasetId: string; reason: string }
   | { condition: "old_storage_open"; datasetId: string; reason: string; restored: boolean }
   | { condition: "entries_lost"; restored: string[]; open: string[]; unverified: boolean }
-  | { condition: "old_place_recorded"; datasetId: string };
+  | { condition: "old_place_recorded"; datasetId: string }
+  | { condition: "dataset_entry_missing"; datasetId: string };
 
 /** The conditions that are about one dataset, each mailed for each. */
 const PER_DATASET: ReadonlySet<StoragePolicyAlert["condition"]> = new Set([
@@ -124,6 +131,7 @@ const PER_DATASET: ReadonlySet<StoragePolicyAlert["condition"]> = new Set([
   "staged_copy_failed",
   "old_storage_open",
   "old_place_recorded",
+  "dataset_entry_missing",
 ]);
 
 /** Why a staged file stays, as the mail says it. */
@@ -189,6 +197,15 @@ function describe(alert: StoragePolicyAlert): {
         lines: [
           `Making this dataset public would make the policy ${alert.bytes} of ${alert.capBytes} bytes.`,
           "Nothing was written to the bucket policy and the dataset is still private; free policy space, then resume the approval with --resume.",
+        ],
+      };
+    case "direct_publication_full":
+      return {
+        subject: "[NEMAR] ALERT: bucket policy full, direct publish or restore refused",
+        headline: "A direct publish or a restore is refused: the S3 bucket policy is full",
+        lines: [
+          `Making the dataset public, or private again if a later step failed, would make the policy ${alert.bytes} of ${alert.capBytes} bytes.`,
+          "The bucket policy was not written, and the dataset's files are still private. The answer of the command says whether its GitHub repository was changed and put back. Free space in the bucket policy, then run the same command again.",
         ],
       };
     case "derivatives_closed":
@@ -361,6 +378,17 @@ function describe(alert: StoragePolicyAlert): {
           `Record the right place with: nemar admin storage migrate ${alert.datasetId} --apply --confirm ${alert.datasetId}. If it comes again, somebody still pushes from such a clone: they have to update the CLI and run nemar dataset get in it once.`,
         ],
       };
+    case "dataset_entry_missing":
+      return {
+        subject: `[NEMAR] ALERT: the private dataset ${alert.datasetId} has no bucket-policy entry`,
+        headline: `Uploads to ${alert.datasetId} are refused: its storage is not private`,
+        lines: [
+          "The dataset is private and stored at its public place, and the bucket policy has no entry for it, so whatever is stored there can be read by a stranger who knows its name.",
+          "NEMAR issues no upload credentials or upload URLs for it until the entry is written, and does not write it by itself.",
+          "If its publication is under way, the entry was taken out on purpose: finish the publication, and do not add the entry.",
+          'Otherwise add it now: section 16 of .context/sts-policy-canary-runbook.md, "A private dataset without its entry", says how.',
+        ],
+      };
     case "rollback_incomplete":
       return {
         subject: `[NEMAR] ALERT: incomplete rollback of ${alert.datasetId}`,
@@ -468,7 +496,8 @@ export async function notifyIfPolicyNearCap(env: Bindings, bytes: number | null)
 /**
  * When `err` is a write refused at the cap, log it with the stable tag and send
  * the alert of its source: `full` for a dataset visibility transition,
- * `derivatives_full` for a rewrite of the derivative carve-outs alone. Callers
+ * `publication_full` for an approval, `direct_publication_full` for a publication
+ * without one, `derivatives_full` for a rewrite of the derivative carve-outs alone. Callers
  * still handle (or rethrow) the error themselves; this only makes sure the
  * admins hear of it.
  */
@@ -480,7 +509,9 @@ export async function alertIfPolicyFull(env: Bindings, err: unknown): Promise<vo
       ? "derivatives_full"
       : err.source === "publication"
         ? "publication_full"
-        : "full";
+        : err.source === "direct_publication"
+          ? "direct_publication_full"
+          : "full";
   await notifyStoragePolicyAlert(env, {
     condition,
     bytes: err.bytes,

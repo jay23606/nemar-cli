@@ -16,6 +16,7 @@ import worker from "../src/index";
 import {
   type BucketPolicy,
   MAX_BUCKET_POLICY_BYTES,
+  addPrivateDataset,
   buildPublicAccessPolicy,
   isDatasetPrivate,
   policyByteSize,
@@ -242,6 +243,11 @@ function addDataset(id: string, location: string, extra: Record<string, string |
       .join(", ")})`,
   ).run(...Object.values(row));
   db.query("INSERT INTO user_s3_permissions (user_id, s3_prefix) VALUES (?, ?)").run(ownerId, id);
+}
+
+/** Give a private dataset at its public root the entry that its creation writes. */
+function addEntry(id: string): void {
+  s3.setBucketPolicy(addPrivateDataset(policy(), BUCKET, id));
 }
 
 /** Take the static entry out, as in a policy written before it existed. */
@@ -491,11 +497,306 @@ describe("the prefix is not proven private: nothing is issued", () => {
     expect(sessionPolicies).toEqual([]);
   });
 
-  test("a dataset at its public root asks none of it", async () => {
+  test("a dataset at its public root asks none of it: only whether the policy has its own entry", async () => {
     addDataset("xx090501", "public");
+    addEntry("xx090501");
     dropStaticEntry();
     expect((await post("/datasets/xx090501/upload-credentials", {})).status).toBe(200);
+    expect(s3.log.map((r) => `${r.method} ${r.path}`)).toEqual(["GET /"]);
+  });
+});
+
+describe("upload access to a private dataset at its public root", () => {
+  const ID = "nm000432";
+  const ROUTES: Array<[string, Record<string, unknown>]> = [
+    ["upload-credentials", {}],
+    ["upload-urls", { files: [FILE] }],
+  ];
+  const ask = (route: string, body: Record<string, unknown>, id = ID) =>
+    post(`/datasets/${id}/${route}`, body);
+  const activity = () =>
+    db.query("SELECT last_activity_at FROM datasets WHERE dataset_id = ?").get(ID);
+  const alerts = () =>
+    db
+      .query<{ resource_id: string }, []>(
+        "SELECT resource_id FROM audit_log WHERE action = 'storage_policy_alert'",
+      )
+      .all()
+      .map((r) => r.resource_id);
+  const OLD_ACTIVITY = { last_activity_at: "2026-01-01 00:00:00" };
+
+  function expectIssued(route: string, { status, body }: Answer): void {
+    expect(status).toBe(200);
+    if (route === "upload-credentials") expect(sessionPolicies).toHaveLength(1);
+    else expect(body.upload_urls?.[FILE]).toContain("X-Amz-Signature=");
+  }
+
+  function expectNothingIssued({ status, body }: Answer, expected: 409 | 503): void {
+    expect(status).toBe(expected);
+    expect(body).toMatchObject({ code: "dataset_storage_not_private", dataset_id: ID });
+    expect(body.upload_urls ?? body.credentials ?? body.s3).toBeUndefined();
+    expect(sessionPolicies).toEqual([]);
+    expect(activity()).toEqual(OLD_ACTIVITY);
+    expect(policyPuts()).toBe(0);
+  }
+
+  describe.each(ROUTES)("%s", (route, body) => {
+    test("its own entry is in the policy: issued", async () => {
+      addDataset(ID, "public", OLD_ACTIVITY);
+      addEntry(ID);
+      expectIssued(route, await ask(route, body));
+      expect(alerts()).toEqual([]);
+    });
+
+    test("a wildcard entry covers it: issued", async () => {
+      addDataset(ID, "public", OLD_ACTIVITY);
+      s3.setBucketPolicy(
+        buildPublicAccessPolicy(
+          BUCKET,
+          Array.from({ length: 10 }, (_, i) => `nm00043${i}`),
+        ),
+      );
+      expect(JSON.stringify(policy())).toContain("nm00043?");
+      expect(JSON.stringify(policy())).not.toContain(ID);
+      expectIssued(route, await ask(route, body));
+    });
+
+    test.each([
+      ["the policy has no entry for it", () => {}],
+      ["there is no policy", () => s3.setBucketPolicy(null)],
+    ])("%s: 409, nothing issued, and one mail a day", async (_name, plant) => {
+      addDataset(ID, "public", OLD_ACTIVITY);
+      plant();
+      await withMailCapture(async (sent) => {
+        for (let i = 0; i < 2; i++) {
+          const answer = await ask(route, body);
+          expectNothingIssued(answer, 409);
+          expect(answer.body.error).toContain("trying again before then will not help");
+          expect(answer.body.error).not.toContain("Try again in a few minutes");
+        }
+        const mails = sendsTo(sent, ADMIN_MAIL);
+        expect(mails.map((m) => m.subject)).toEqual([
+          `[NEMAR] ALERT: the private dataset ${ID} has no bucket-policy entry`,
+        ]);
+        expect(JSON.stringify(mails[0])).toContain("until the entry is written");
+        expect(JSON.stringify(mails[0])).toContain(
+          "section 16 of .context/sts-policy-canary-runbook.md",
+        );
+      });
+      expect(alerts()).toEqual([`dataset_entry_missing:${ID}`]);
+      expect(logged.some((l) => l.startsWith("[storage:dataset-not-private]"))).toBe(true);
+    });
+
+    test("the policy cannot be read: 503, nothing issued, and nobody is mailed", async () => {
+      addDataset(ID, "public", OLD_ACTIVITY);
+      addEntry(ID);
+      const stubbed = globalThis.fetch;
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) =>
+        new URL(input instanceof Request ? input.url : String(input)).searchParams.has("policy")
+          ? new Response(null, { status: 500 })
+          : stubbed(input, init)) as typeof fetch;
+      await withMailCapture(async (sent) => {
+        const answer = await ask(route, body);
+        expectNothingIssued(answer, 503);
+        expect(answer.body.error).toContain("Try again in a few minutes");
+        expect(sendsTo(sent, ADMIN_MAIL)).toEqual([]);
+      });
+      expect(alerts()).toEqual([]);
+      expect(logged.join("\n")).toContain("the bucket policy could not be read");
+    });
+
+    test.each([
+      ["a public dataset", ID, { visibility: "public" }],
+      ["a mirror of OpenNeuro data", "on000432", { source: "openneuro" }],
+      ["a staging exemplar", "xx099950", { is_exemplar: 1 }],
+      ["the test dataset whose reset writes no entry", "nm099999", {}],
+    ])("%s needs no entry, and the policy is not read", async (_name, id, extra) => {
+      addDataset(id, "public", extra);
+      expectIssued(route, await ask(route, body, id));
+      expect(s3.log).toEqual([]);
+    });
+
+    /** Answer the read of the policy as it is, and run `then` before the route goes on. */
+    async function afterPolicyRead(then: () => void, run: () => Promise<void>): Promise<void> {
+      const stubbed = globalThis.fetch;
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const res = await stubbed(input, init);
+        const url = new URL(input instanceof Request ? input.url : String(input));
+        if (url.searchParams.has("policy")) then();
+        return res;
+      }) as typeof fetch;
+      try {
+        await run();
+      } finally {
+        globalThis.fetch = stubbed;
+      }
+    }
+
+    test("a publication that ended since the row was read: issued, and nobody is mailed", async () => {
+      addDataset(ID, "public", OLD_ACTIVITY);
+      await afterPolicyRead(
+        () => db.query("UPDATE datasets SET visibility = 'public' WHERE dataset_id = ?").run(ID),
+        async () => expectIssued(route, await ask(route, body)),
+      );
+      expect(alerts()).toEqual([]);
+    });
+
+    const publicationRequest = (
+      status: string,
+      steps: string[],
+      currentStep: string | null = null,
+    ) =>
+      db
+        .query(
+          "INSERT INTO publication_requests (dataset_id, requested_by, status, steps_completed, current_step) VALUES (?, ?, ?, ?, ?)",
+        )
+        .run(ID, ownerId, status, JSON.stringify(steps), currentStep);
+    const directPublication = (until: string) =>
+      db
+        .query(
+          "INSERT INTO direct_publications (claim, dataset_id, until) VALUES ('c', ?, datetime('now', ?))",
+        )
+        .run(ID, until);
+
+    test.each<[string, () => void]>([
+      [
+        "an approval is at the step that takes the entry out",
+        () => publicationRequest("approving", ["ci_check"], "s3_public_read"),
+      ],
+      [
+        "an approval took the entry out and goes on",
+        () => publicationRequest("approving", ["ci_check", "s3_promote", "s3_public_read"]),
+      ],
+      [
+        "an approval took the entry out and was stopped",
+        () => publicationRequest("blocked", ["ci_check", "s3_promote", "s3_public_read"]),
+      ],
+      ["a direct publish or a restore is running", () => directPublication("+15 minutes")],
+    ])("%s: 503 with its own code, and nobody is mailed", async (_name, plant) => {
+      addDataset(ID, "public", OLD_ACTIVITY);
+      plant();
+      await withMailCapture(async (sent) => {
+        const answer = await ask(route, body);
+        expect(answer.status).toBe(503);
+        expect(answer.body).toEqual({
+          error: expect.stringContaining("Try again when the publication is finished"),
+          code: "dataset_being_published",
+          dataset_id: ID,
+        });
+        expect(sendsTo(sent, ADMIN_MAIL)).toEqual([]);
+      });
+      expect(sessionPolicies).toEqual([]);
+      expect(activity()).toEqual(OLD_ACTIVITY);
+      expect(alerts()).toEqual([]);
+    });
+
+    test.each<[string, () => void]>([
+      ["a claim that has run out", () => directPublication("-1 seconds")],
+      [
+        "the finished request of a dataset taken back since",
+        () => publicationRequest("published", ["ci_check", "s3_promote", "s3_public_read"]),
+      ],
+      ["a request nobody has approved", () => publicationRequest("requested", [])],
+      [
+        "an approval that stopped at a check",
+        () => publicationRequest("approving", ["ci_check"], "enrichment_check"),
+      ],
+    ])("%s is no publication under way: 409, and the mail", async (_name, plant) => {
+      addDataset(ID, "public", OLD_ACTIVITY);
+      plant();
+      await withMailCapture(async (sent) => {
+        expectNothingIssued(await ask(route, body), 409);
+        expect(sendsTo(sent, ADMIN_MAIL)).toHaveLength(1);
+      });
+      expect(alerts()).toEqual([`dataset_entry_missing:${ID}`]);
+    });
+
+    test("a staged dataset needs none: its prefix is proven instead", async () => {
+      addDataset(ID, "prepublish");
+      expect(isDatasetPrivate(policy(), BUCKET, ID)).toBe(false);
+      expectIssued(route, await ask(route, body));
+    });
+
+    test("a stranger is refused as before, whatever the policy says", async () => {
+      addDataset(ID, "public", OLD_ACTIVITY);
+      db.query("DELETE FROM user_s3_permissions").run();
+      expect((await ask(route, body)).status).toBe(403);
+      expect(s3.log).toEqual([]);
+    });
+  });
+
+  test("downloading from it goes on, and the policy is not read", async () => {
+    addDataset(ID, "public");
+    const { status, body } = await post(`/datasets/${ID}/download-credentials`, {});
+    expect(status).toBe(200);
+    expect(body).not.toHaveProperty("accepts_uploads");
     expect(s3.log).toEqual([]);
+  });
+
+  describe("download credentials asked for an upload with other keys (for_upload)", () => {
+    const forUpload = (id = ID) =>
+      post(`/datasets/${id}/download-credentials`, { for_upload: true });
+
+    test("its entry is in the policy: a yes, beside the place", async () => {
+      addDataset(ID, "public");
+      addEntry(ID);
+      const { status, body } = await forUpload();
+      expect(status).toBe(200);
+      expect(body).toMatchObject({
+        accepts_uploads: true,
+        storage_location: "public",
+        s3: { prefix: `${ID}/objects` },
+      });
+    });
+
+    test("no entry: refused as an upload is, no session, one mail", async () => {
+      addDataset(ID, "public", OLD_ACTIVITY);
+      await withMailCapture(async (sent) => {
+        const answer = await forUpload();
+        expectNothingIssued(answer, 409);
+        expect(answer.body).not.toHaveProperty("accepts_uploads");
+        expect(sendsTo(sent, ADMIN_MAIL)).toHaveLength(1);
+      });
+    });
+
+    test("the policy cannot be read: 503, and no session", async () => {
+      addDataset(ID, "public", OLD_ACTIVITY);
+      addEntry(ID);
+      const stubbed = globalThis.fetch;
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) =>
+        new URL(input instanceof Request ? input.url : String(input)).searchParams.has("policy")
+          ? new Response(null, { status: 500 })
+          : stubbed(input, init)) as typeof fetch;
+      expectNothingIssued(await forUpload(), 503);
+    });
+
+    test("a staged dataset is a yes, and one being moved is not", async () => {
+      addDataset(ID, "prepublish");
+      expect((await forUpload()).body.accepts_uploads).toBe(true);
+      addDataset("nm000433", "promoting");
+      const moving = await forUpload("nm000433");
+      expect(moving.status).toBe(200);
+      expect(moving.body.accepts_uploads).toBe(false);
+    });
+
+    test("a public dataset is answered as without it", async () => {
+      addDataset(ID, "public", { visibility: "public" });
+      const { status, body } = await forUpload();
+      expect(status).toBe(400);
+      expect(body.code).toBe("dataset_public");
+      expect(s3.log).toEqual([]);
+    });
+  });
+
+  test("two datasets are two mails", async () => {
+    addDataset(ID, "public");
+    addDataset("nm000433", "public");
+    await withMailCapture(async (sent) => {
+      for (const id of [ID, "nm000433"]) {
+        expect((await ask("upload-credentials", {}, id)).status).toBe(409);
+      }
+      expect(sendsTo(sent, ADMIN_MAIL)).toHaveLength(2);
+    });
   });
 });
 
@@ -634,6 +935,7 @@ describe("upload credentials for a staged dataset", () => {
 
   test("a dataset at its public root gets no marker from the server", async () => {
     addDataset("xx090501", "public");
+    addEntry("xx090501");
     expect((await post("/datasets/xx090501/upload-credentials", {})).status).toBe(200);
     expect(s3.objects.size).toBe(0);
   });

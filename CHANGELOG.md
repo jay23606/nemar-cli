@@ -18,7 +18,8 @@ earlier releases are described only by their generated notes.
 Release 0.10.80 (#3318, ADR 0194).
 The bucket policy names every private dataset and AWS caps it at 20,480 bytes, so new deposits and publications were about to be refused (#2497, #3209).
 This release adds one private prefix, `prepublish/<id>/`, for data that is not published yet, and what is needed to publish from it and to move existing private datasets there.
-New deposits go on as before until the owner sets `PREPUBLISH_DEPOSITS_ENABLED`, which this release sets nowhere.
+New deposits are stored as before until the owner sets `PREPUBLISH_DEPOSITS_ENABLED`, which this release sets nowhere.
+Until the policy has the `prepublish/*` entry, each write of it needs 34 bytes more than before: with less than 66 bytes free, creating a dataset, a sandbox one included, and taking one offline are refused.
 
 **Storage of unpublished data.**
 
@@ -35,11 +36,17 @@ New deposits go on as before until the owner sets `PREPUBLISH_DEPOSITS_ENABLED`,
   With no data to send it pushes git only (#3328).
 - A version DOI is no longer minted for a dataset that is not public (#3328).
 - Every bucket-policy write adds the `prepublish/*` entry, and a rewrite puts back entries of private datasets that an overlapping write removed, or tells the administrators (#3328, #3333).
+- Upload access to a private dataset stored at `<id>/` is refused (`dataset_storage_not_private`) while the bucket policy has no entry for it (409) or cannot be read (503); a missing entry is mailed to the administrators (#3318).
+  While its publication is under way the answer is 503 `dataset_being_published`, without a mail.
+- `nemar dataset push` uses AWS keys from the environment for a dataset that is not public only when the server says that its storage takes uploads now (`for_upload` and `accepts_uploads` of `download-credentials`) (#3318).
+- A direct publish, and a restore, is refused before anything is changed when the bucket policy has no room for it, or none to take it back: with less than 34 bytes free while the policy lacks the `prepublish/*` entry (#3318).
+  The administrators get a mail of its own about it.
 - Deleting a dataset keeps its policy entry when some of its objects could not be deleted (#3325).
 - File names given for an upload are validated more strictly (#3331).
 
 **Deploy note.**
 
+- Before the deploy, see that the bucket policy has at least 66 bytes free, and make `nemar admin storage policy rewrite` its first write afterwards.
 - Follow "The order of everything from section 7 on" in `.context/sts-policy-canary-runbook.md`: merge nemarDatasets/.github#194 right after the Worker is live, and turn no switch on and move no dataset before that and before its other steps have passed.
 - Once any dataset's `storage_location` is not `public`, do not roll the Worker back to 0.10.79.
 - The 60-day window for unpublished data (#3324) is not in this release.

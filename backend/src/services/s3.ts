@@ -52,6 +52,7 @@ import {
   listDerivativeCarveOuts,
   listPrivateDatasets,
   planEntryDrop,
+  planPublicationUndo,
   planVisibilityTransition,
   policyByteSize,
   preflightPublicPolicySize,
@@ -62,6 +63,7 @@ import { type FloorStoreSize, floorStoreSizes } from "./compute-floor-memory.js"
 import { isValidDatasetId } from "./datasetId.js";
 import { testS3EndpointOverride } from "./environment.js";
 import {
+  APPROVAL_TAKES_ENTRY_SQL,
   ENTRY_MUST_STAY_SQL,
   EntryMustStayError,
   NEEDS_OWN_ENTRY_SQL,
@@ -2409,6 +2411,33 @@ export async function preflightDatasetPublicPolicy(
 }
 
 /**
+ * Throw a {@link BucketPolicyFullError} unless making `datasetId` public fits and could be taken back: the
+ * policy after the publication has to fit, and so has that one with the dataset private again. Reads only. For the paths that write
+ * the policy before the database and put it back when the database fails; asked before anything is changed,
+ * so a refusal leaves everything as it was. A policy that cannot be read throws too.
+ */
+export async function assertPublicationCanBeUndone(
+  options: PresignedUrlOptions,
+  datasetId: string,
+  db: D1Database,
+): Promise<void> {
+  if (!isValidDatasetId(datasetId)) {
+    throw new Error(`Invalid dataset ID for bucket policy: "${datasetId}"`);
+  }
+  const [current, derivativeIds] = await Promise.all([
+    getBucketPolicy(options),
+    listDerivativeCarveOutCandidates(db),
+  ]);
+  const undo = planPublicationUndo(current, options.bucket, datasetId, derivativeIds);
+  if (undo.ok) return;
+  throw new BucketPolicyFullError(
+    `Bucket policy full: making ${datasetId} public, or making it private again if a later step failed, would write ${undo.bytes} of ${MAX_BUCKET_POLICY_BYTES} bytes; free space in the bucket policy first (#3318, ADR 0145)`,
+    undo.bytes,
+    "direct_publication",
+  );
+}
+
+/**
  * A rewrite of the derivative carve-outs found no bucket policy. It writes
  * nothing: creating the public-read statement would make a bucket public that
  * was not, which is never a derivative rewrite's call.
@@ -2448,11 +2477,7 @@ async function privateDatasetsLeftPublic(
                OR (d.status = 'active'
                    AND (d.created_at > datetime('now', '-15 minutes')
                         OR d.dataset_id IN (SELECT value FROM json_each(?)))
-                   AND NOT EXISTS (
-                     SELECT 1 FROM publication_requests pr
-                      WHERE pr.dataset_id = d.dataset_id AND pr.status <> 'published'
-                        AND (pr.status = 'approving' OR pr.steps_completed LIKE '%"s3_public_read"%'
-                             OR pr.steps_completed LIKE '%"s3_promote"%'))))`,
+                   AND NOT ${APPROVAL_TAKES_ENTRY_SQL}))`,
     )
     .bind(JSON.stringify(dropped))
     .all<{ dataset_id: string }>();

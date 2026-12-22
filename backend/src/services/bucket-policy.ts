@@ -914,6 +914,32 @@ export function preflightPublicPolicySize(
   };
 }
 
+/** What a publication and taking it back would come to, priced before it is made. */
+export interface PublicationUndoPlan {
+  /** True when both writes fit, or making the dataset public writes none. */
+  ok: boolean;
+  /** Size of the larger of the two policies (the live policy's when no write is needed). */
+  bytes: number;
+}
+
+/**
+ * Price making `datasetId` public and its undo: the policy that the publication would write, and that one with
+ * the dataset made private again. The second can be larger than the live policy, because every write adds the static entries that
+ * an older policy lacks. So a publication can fit while its undo does not, and its files would stay public.
+ */
+export function planPublicationUndo(
+  policy: BucketPolicy | null,
+  bucket: string,
+  datasetId: string,
+  derivativeIds: readonly string[],
+): PublicationUndoPlan {
+  const publish = planVisibilityTransition(policy, bucket, datasetId, false, derivativeIds);
+  if (publish.noWriteNeeded) return { ok: true, bytes: publish.currentBytes };
+  const undo = planVisibilityTransition(publish.next, bucket, datasetId, true, derivativeIds);
+  const bytes = Math.max(publish.bytes, undo.bytes);
+  return { ok: bytes <= MAX_BUCKET_POLICY_BYTES, bytes };
+}
+
 /**
  * What every policy writer of s3.ts is given: the Worker's environment (its
  * D1, from which the derivative carve-outs are rebuilt at every write) and the
@@ -934,11 +960,12 @@ export interface PolicyWriteContext {
 
 /**
  * What a refused write was doing: a dataset creation/revert (`dataset`), a
- * publication approval (`publication`), or a rewrite of the derivative
- * carve-outs alone (`derivatives`: a license-tier change, the administrator's
+ * publication approval (`publication`), a publication without one
+ * (`direct_publication`: the administrator's direct publish, a withdrawn dataset
+ * put back), or a rewrite of the derivative carve-outs alone (`derivatives`: a license-tier change, the administrator's
  * rewrite). The alert says which.
  */
-export type PolicyWriteSource = "dataset" | "publication" | "derivatives";
+export type PolicyWriteSource = "dataset" | "publication" | "direct_publication" | "derivatives";
 
 /**
  * A policy write refused because the policy it would write is over AWS's cap

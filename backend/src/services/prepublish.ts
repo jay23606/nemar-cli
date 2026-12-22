@@ -19,9 +19,11 @@ import {
   parseStorageLocation,
   storageRootDatasetId,
 } from "../../../shared/storage-location.js";
+import { RESETTABLE_TEST_DATASET_ID } from "../constants.js";
 import type { Bindings } from "../types/bindings.js";
 import { excludesPrepublish, isDatasetPrivate } from "./bucket-policy.js";
-import { entriesThatMustStay } from "./public-root-entry.js";
+import { DIRECT_PUBLICATION_SQL } from "./direct-publication.js";
+import { APPROVAL_REACHED_ENTRY_SQL, entriesThatMustStay } from "./public-root-entry.js";
 import {
   type PresignedUrlOptions,
   buildPublicObjectUrl,
@@ -32,6 +34,7 @@ import {
   s3OptionsFromEnv,
 } from "./s3.js";
 import { notifyStoragePolicyAlert } from "./storage-policy-alert.js";
+import { type StorageLocationRow, storageRootOf } from "./storage-root.js";
 
 /**
  * The first CLI that stores a dataset where the server says. An older one builds `<id>/objects`
@@ -42,6 +45,9 @@ export const PREPUBLISH_MIN_CLI_VERSION = "0.10.80";
 
 /** Stable log tag for a credential or a URL that was not issued because the prefix is not proven private. */
 export const PREPUBLISH_NOT_PRIVATE_TAG = "[prepublish:not-private]";
+
+/** Stable log tag for upload access refused because a private dataset's public root is not shown to be private. */
+export const DATASET_STORAGE_NOT_PRIVATE_TAG = "[storage:dataset-not-private]";
 
 /** How long each request of the proof may take. No answer is a refusal, so it is short. */
 const PROOF_TIMEOUT_MS = 10_000;
@@ -180,11 +186,15 @@ async function assertPrivate(
   }
 }
 
-/** What a route answers when {@link assertPrepublishPrivate} throws. */
+/**
+ * What a route answers when the storage it would give access to is not shown to be private:
+ * `prepublish/` ({@link assertPrepublishPrivate}), or a private dataset's own public root
+ * ({@link refuseUnlessPublicRootIsPrivate}).
+ */
 export interface NotPrivateRefusal {
   /** The sentence a person reads; the CLI shows this field. */
   error: string;
-  code: "prepublish_not_private";
+  code: "prepublish_not_private" | "dataset_storage_not_private" | "dataset_being_published";
   /** Absent when the refusal came before any id was claimed. */
   dataset_id?: string;
 }
@@ -216,8 +226,10 @@ export async function prepublishNotPrivateRefusal(
 }
 
 /**
- * What an existing dataset's credential and URL routes ask first: null when `root` is a public root,
- * whose carve-out was written when it was created, or a staged one just proven private.
+ * What an existing dataset's credential and URL routes ask first: null when `root` is a staged root just
+ * proven private, or a public root, about which this says nothing. A private dataset at its public root is
+ * private only while its own entry is in the policy, and an entry can be missing: whoever gives access to
+ * write there asks {@link refuseUnlessPublicRootIsPrivate} as well.
  */
 export async function refuseUnlessStagedIsPrivate(
   env: Bindings,
@@ -230,6 +242,95 @@ export async function refuseUnlessStagedIsPrivate(
   } catch (err) {
     return prepublishNotPrivateRefusal(env, storageRootDatasetId(root), err);
   }
+}
+
+/** What {@link refuseUnlessPublicRootIsPrivate} reads of the dataset's row. */
+export type UploadTarget = StorageLocationRow & {
+  visibility: string;
+  source: string | null;
+  is_exemplar: number | null;
+};
+
+/**
+ * What the routes that let somebody upload to an existing dataset ask besides
+ * {@link refuseUnlessStagedIsPrivate}: null unless the dataset is private, is stored at its public root, and
+ * the live bucket policy does not hold its entry, or could not be read. The bucket is public but for what
+ * the policy names, so a file uploaded then could be read by anyone. Never answered from a cache.
+ *
+ * It does not write the entry: that could undo a publication under way, which takes the entry out before
+ * the row says `public`, and the policy may have no room for it.
+ *
+ * A missing entry is answered 409 and not 5xx: the CLI takes a 5xx for no answer, and its push then falls back
+ * on AWS keys from the environment, which would store the files in the open place. A policy that could not be
+ * read is 503, so that the renewal of a long upload tries again.
+ *
+ * A publication takes the entry out before the row says `public`. So when it is missing the row is read
+ * again: one that is public by now is let through, and one whose publication is under way is refused with 503
+ * and its own code (`dataset_being_published`), and nobody is mailed.
+ *
+ * Exempt are the three kinds of private row that have no entry on purpose, and hold public data: a mirror of an
+ * OpenNeuro dataset (`source = 'openneuro'`), a staging exemplar (`is_exemplar = 1`), and the test dataset
+ * whose reset makes it private without one.
+ */
+export async function refuseUnlessPublicRootIsPrivate(
+  env: Bindings,
+  row: UploadTarget,
+): Promise<{ status: 409 | 503; body: NotPrivateRefusal } | null> {
+  const datasetId = row.dataset_id;
+  if (row.visibility === "public" || isPrepublishRoot(storageRootOf(row))) return null;
+  if (
+    row.source === "openneuro" ||
+    row.is_exemplar === 1 ||
+    datasetId === RESETTABLE_TEST_DATASET_ID
+  ) {
+    return null;
+  }
+
+  const refusal = (
+    status: 409 | 503,
+    error: string,
+    code: NotPrivateRefusal["code"] = "dataset_storage_not_private",
+  ) => ({ status, body: { error, code, dataset_id: datasetId } });
+  const options = s3OptionsFromEnv(env);
+  let policy: Awaited<ReturnType<typeof getBucketPolicy>>;
+  try {
+    policy = await getBucketPolicy(options, AbortSignal.timeout(PROOF_TIMEOUT_MS));
+  } catch (err) {
+    console.error(
+      `${DATASET_STORAGE_NOT_PRIVATE_TAG} ${datasetId}: the bucket policy could not be read: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return refusal(
+      503,
+      `NEMAR could not confirm that the storage of ${datasetId} is private, so it gave no access to upload to it. Try again in a few minutes; if this comes back, write to support@nemar.org.`,
+    );
+  }
+  if (isDatasetPrivate(policy, options.bucket, datasetId)) return null;
+  // Read after the policy: a publication that ended in between has its row changed by now.
+  const now = await env.DB.prepare(
+    `SELECT d.visibility, (${APPROVAL_REACHED_ENTRY_SQL} OR ${DIRECT_PUBLICATION_SQL}) AS being_published
+       FROM datasets d WHERE d.dataset_id = ?`,
+  )
+    .bind(datasetId)
+    .first<{ visibility: string; being_published: number }>();
+  if (now?.visibility === "public") return null;
+  if (now?.being_published) {
+    console.warn(
+      `${DATASET_STORAGE_NOT_PRIVATE_TAG} ${datasetId}: without an entry in the bucket policy, and its publication is under way`,
+    );
+    return refusal(
+      503,
+      `${datasetId} is being published, and nothing can be added until that is done. Try again when the publication is finished; if it stays like this, write to support@nemar.org.`,
+      "dataset_being_published",
+    );
+  }
+  console.error(
+    `${DATASET_STORAGE_NOT_PRIVATE_TAG} ${datasetId}: private, stored at its public root, and without an entry in the bucket policy`,
+  );
+  await notifyStoragePolicyAlert(env, { condition: "dataset_entry_missing", datasetId });
+  return refusal(
+    409,
+    `The storage of ${datasetId} is not private at the moment, so NEMAR gave no access to upload to it. A NEMAR administrator has to correct this, and trying again before then will not help. Write to support@nemar.org to ask when it is done.`,
+  );
 }
 
 /**

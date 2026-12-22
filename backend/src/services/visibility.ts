@@ -31,6 +31,7 @@
 import { parseStorageLocation } from "../../../shared/storage-location.js";
 import type { Bindings } from "../types/bindings.js";
 import { FIRST_PUBLICATION_STAMP_SQL, expectedRepoVisibility } from "./anonymity.js";
+import type { PolicyWriteSource } from "./bucket-policy.js";
 import { centralCheckDispatchOn } from "./central-check-dispatch";
 import { purgeQualityCache } from "./cloudflare.js";
 import {
@@ -46,7 +47,13 @@ import { refuseMoveBegun, refuseUnpromoted } from "./prepublish.js";
 import { type GateDefer, type GatePurgeOutcome, purgePublicGate } from "./public-gate.js";
 import { MAY_TURN_PUBLIC_SQL } from "./public-root-entry.js";
 import { mirrorReconcileRemovals, resolveRepoCollaborators } from "./repo-spec.js";
-import { hasPublicRead, markDatasetPrivate, markDatasetPublic, s3OptionsFromEnv } from "./s3.js";
+import {
+  assertPublicationCanBeUndone,
+  hasPublicRead,
+  markDatasetPrivate,
+  markDatasetPublic,
+  s3OptionsFromEnv,
+} from "./s3.js";
 import {
   alertIfPolicyFull,
   notifyIfPolicyNearCap,
@@ -87,10 +94,11 @@ async function setDatasetPublicity(
   env: Bindings,
   datasetId: string,
   visibility: "public" | "private",
+  source: PolicyWriteSource = "dataset",
 ): Promise<void> {
   try {
     if (visibility === "public") {
-      await markDatasetPublic(s3OptionsFromEnv(env), datasetId, policyWriteContext(env));
+      await markDatasetPublic(s3OptionsFromEnv(env), datasetId, policyWriteContext(env), source);
     } else {
       await notifyIfPolicyNearCap(
         env,
@@ -216,6 +224,21 @@ async function changeVisibility(
     };
   }
 
+  // A failure of the database below puts the policy back, so ask now whether that would fit.
+  if (visibility === "public" && priorS3Private) {
+    try {
+      await assertPublicationCanBeUndone(s3OptionsFromEnv(env), datasetId, db);
+    } catch (undoError) {
+      await alertIfPolicyFull(env, undoError);
+      return {
+        ok: false,
+        stage: "s3",
+        error: undoError instanceof Error ? undoError.message : String(undoError),
+        githubReverted: true,
+      };
+    }
+  }
+
   let githubChanged = false;
   if (priorRepoPrivate !== isPrivate) {
     const ghResult = await setRepoVisibility(repoName, isPrivate, pat);
@@ -232,7 +255,7 @@ async function changeVisibility(
   let s3Changed = false;
   if (priorS3Private !== targetS3Private) {
     try {
-      await setDatasetPublicity(env, datasetId, visibility);
+      await setDatasetPublicity(env, datasetId, visibility, "direct_publication");
       s3Changed = true;
     } catch (s3Error) {
       const s3Msg = s3Error instanceof Error ? s3Error.message : String(s3Error);

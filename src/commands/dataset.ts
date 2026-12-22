@@ -3749,6 +3749,20 @@ const isPrepublishNotPrivate = (error: unknown): boolean =>
   error instanceof ApiError &&
   (error.rawBody as { code?: unknown } | null | undefined)?.code === "prepublish_not_private";
 
+/** The codes of a refusal that is about the dataset's own storage, whatever its HTTP status. */
+const UPLOAD_REFUSED_CODES: readonly unknown[] = [
+  "dataset_storage_not_private",
+  "dataset_being_published",
+];
+
+/**
+ * Whether the server refused an upload because the dataset's own storage is not shown to be private, or is
+ * being made public. It says what to do. A 5xx with such a code is an answer, not the lack of one.
+ */
+const isUploadRefused = (error: unknown): boolean =>
+  error instanceof ApiError &&
+  UPLOAD_REFUSED_CODES.includes((error.rawBody as { code?: unknown } | null | undefined)?.code);
+
 /**
  * The data copy of `nemar dataset push` and `nemar dataset update` when NEMAR issued upload
  * credentials: the renewing, location-log-driven copy, renewed through the same credentials
@@ -6842,7 +6856,7 @@ Examples:
               spinner.fail(`Could not request access: ${errorDetail(retryError)}`);
             }
             s3PushFailed = true;
-          } else if (!isTransientRenewError(credError)) {
+          } else if (!isTransientRenewError(credError) || isUploadRefused(credError)) {
             // The server answered, and the answer is no: other credentials do not change it.
             stop(
               `NEMAR refused upload credentials for ${pushDatasetId}: ${errorDetail(credError)}`,
@@ -6850,10 +6864,13 @@ Examples:
             );
           } else {
             // The server did not answer about the upload, so the environment's AWS keys may be used, but
-            // only where it says the dataset is stored. Those keys are confined to no prefix, and a clone
-            // can be older than the server's record (ADR 0194).
-            const named = await askObjectsPlace(pushDatasetId);
-            if ("unknown" in named) {
+            // only where it says the dataset is stored, and only when it says that this place takes uploads
+            // now. Those keys are confined to no prefix, a clone can be older than the server's record
+            // (ADR 0194), and the place of a private dataset can be open to anyone.
+            const named = await askObjectsPlace(pushDatasetId, { forUpload: true });
+            if ("unknown" in named && isUploadRefused(named.unknown)) {
+              stop(`NEMAR refused uploads to ${pushDatasetId}: ${errorDetail(named.unknown)}`, "");
+            } else if ("unknown" in named) {
               stop(
                 `NEMAR did not confirm where ${pushDatasetId} is stored: ${errorDetail(named.unknown)}`,
                 isTransientRenewError(named.unknown) && !isPrepublishNotPrivate(named.unknown)
@@ -6880,6 +6897,11 @@ Examples:
               stop(
                 `NEMAR did not say whether ${pushDatasetId} takes new data at the moment.`,
                 "Try again later.",
+              );
+            } else if (!named.acceptsUploads) {
+              stop(
+                `NEMAR did not confirm that ${pushDatasetId}, which is not public, takes uploads now, so AWS keys from the environment are not used.`,
+                "Try again later; if this comes back, write to support@nemar.org.",
               );
             } else {
               const problem = await placeProblemAfterFetch(cwd, remoteName, named.place);
