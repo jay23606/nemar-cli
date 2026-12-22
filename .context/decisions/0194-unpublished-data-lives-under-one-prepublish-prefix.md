@@ -21,7 +21,7 @@ Compaction has bought time twice and cannot fix this, because the policy still g
 1. **One prefix is private.**
    Everything stored for a dataset that has not been published lives under `prepublish/<id>/`: `objects/`, `version/`, `archives/`, `zarr/` and `nemar-derivatives/`.
    One static entry, `prepublish/*`, keeps it all out of public read, beside `staging/*`.
-   A new dataset adds no policy entry, and a publication writes no policy.
+   A new dataset adds no policy entry, and a publication writes no policy, but for one case (see "How a publication promotes"): a license that keeps derivatives private needs its own entry at `<id>/`.
 2. **The location is recorded, never inferred.**
    A D1 column on `datasets` says where the dataset's data is: `public` (`<id>/`), `prepublish`, or `promoting`.
    One helper turns the id and that value into a key.
@@ -68,16 +68,64 @@ Compaction has bought time twice and cannot fix this, because the policy still g
   A creation is checked twice: before an id is claimed or a repository created, and again before its first URL, where a refusal rolls it back.
   When the check shows the prefix open (no entry, or a stranger's read answered 200) the administrators are mailed, at most once a day, and the depositor is told that only they can end it.
   The object has to exist because S3 answers a stranger 403 for a missing key even in a public prefix.
-- Until promotion exists, every path that would make a staged dataset public refuses with `prepublish_not_promotable` before it changes anything, and so does every path that would reserve or publish a DOI for it.
+- Every path but the approval of a publication request that would make a staged dataset public refuses with `prepublish_not_promotable` before it changes anything, and so does every path that would reserve or publish a DOI for it.
+  By the time an approval reaches a DOI, the row is `public`.
 - The CLI accepts a remote under `prepublish/` only when a server answer names it, and stops a running copy when renewed credentials name another place.
   The next `push` or `update` fetches origin's git-annex branch, where a promotion records the new `fileprefix`, before it compares the places.
   Fetching is not enough on git-annex 10.20261113 and later: a clone that verified the remote goes on using the configuration it verified, and a plain `git annex enableremote nemar-s3` there writes the old `fileprefix` back to the branch.
   So the CLI also has git-annex accept the change (`verifyremote --safe`), once it has compared the recorded place with the one the server names.
 - `/download-credentials` says the dataset's `storage_location`, for a public dataset beside its refusal, and a push with keys NEMAR did not issue sends data only where that answer names the clone's remote and is not `promoting`.
 
+## How a publication promotes (phase 4)
+
+- `s3_promote` is the approval's first step that changes something, after the gates and before `s3_public_read`.
+  It runs in calls of about twenty seconds that the CLI repeats, so a large dataset takes hours and may be stopped at any point; the same approval goes on.
+- **The row is the lock.**
+  It goes to `promoting` before the first copy and to `public` after the last check, each in one conditional update.
+  Meanwhile nothing is written to the staged storage (409 `promotion_running`), and every reader goes on reading it.
+- **Everything that can be known is asked before the row changes**, because from then on the request cannot be denied and nothing can be uploaded.
+  The prefix is proven private, the destination holds nothing but what an earlier run copied (another git-annex marker included), the staged storage holds no folder a promotion does not know, the policy has room where an entry is needed, and origin's git-annex branch is one the new place can be recorded on.
+  Then every data file is looked at: it has the size its key declares, and S3 states a checksum its copy can be compared with.
+  A large dataset takes several calls for that, and each leaves the row `prepublish` and the request deniable.
+- **One defect shows only in the copy: a staged file whose bytes are not its key's.**
+  S3 computes the checksum while it copies.
+  The bad copy is deleted, the row stays `promoting`, and the approval says that approving again does not help before a person has repaired it.
+  An administrator puts the right bytes over the staged object and approves again (runbook section 9).
+  There is no command for it: it needs somebody who has the right file, and it is not expected to happen.
+- **One policy entry, for two license tiers.**
+  A dataset whose tier is `noderiv` or `unknown` gets `<id>/nemar-derivatives/*` in the policy, written and read back before anything is copied.
+  So the policy grows with such publications, as it did before this decision, and a full policy refuses them.
+- **Archives are built again, not copied.**
+  The Worker may not read the tags an archive carries, and the publication's own version tag builds the zip.
+  The row's archive state is cleared when it becomes `public`, and an archive job that fails in between is neither counted nor started again.
+- **An object that S3 states no comparable checksum for is refused**, by name, before it is copied.
+  That is a data file whose key holds no digest S3 can answer for (or one over 5 GiB, whose copy is made in parts) and whose staged object carries no full-object CRC64NVME.
+  S3 adds that checksum to everything sent without another one, as git-annex sends it, so this needs a client that chose another.
+- **Our lock on a copy says that it was verified**, because only a verified version is locked; that is how a run that was cut off knows what is done.
+  A copy of any other folder is compared with its source on every run.
+- **The new `fileprefix` is recorded before the row is `public`**, as one more line for the same remote, with a later date than any it has.
+- **A file can arrive after the last listing**, through a session issued before the promotion, which lives for at most two hours.
+  A daily job looks at each promoted dataset once, two hours after it finished or later, and copies what is new.
+  It never deletes, and the staged copy may not be deleted before that look has succeeded (`dataset_promotions.late_checked_at`).
+- **The publication's own files are never written over.**
+  Outside `objects/` nothing in a public file's name says what its bytes are, and the later steps of a publication make some of them anew.
+  So the daily look copies such a file only if it was written since the promotion began and has no public one; it does not bring back an older one.
+  Two cases it cannot decide: a late staged file whose public one differs, and an older staged file with no public one.
+  The second was either deleted on purpose, or landed after the last listing under an earlier date, because Amazon dates an object uploaded in parts from the start of its upload.
+  In both it changes nothing, leaves `late_checked_at` empty, and tells the administrators once.
+  They settle it in the bucket, which is the acknowledgment (runbook section 10); the next look then finishes.
+  During the promotion a copy replaces only the object that was listed, by a condition S3 checks, and only while the row says `promoting`, so a second approval that is still copying cannot undo what the first one's publication wrote.
+- **An old clone could undo the move.**
+  `git annex enableremote` writes what the clone records back with today's date, and git-annex goes by the latest line.
+  So the CLI takes origin's record before it enables the remote, and corrects a clone where that has already happened.
+  Only an older CLI, or git-annex by hand, can still push the old place to origin; the deletion of the staged copy has to check origin's record first.
+- **No file name of an unpublished dataset goes to a public log.**
+  A web approval runs in a public repository's workflow, so the approval's words and `last_error` never name a file.
+  `publish status` does, to those who may see the dataset.
+
 ## Consequences
 
-- The policy size no longer depends on how many private datasets exist, so neither creation nor publication can be refused by the cap.
+- The policy size no longer depends on how many private datasets exist, so the cap refuses no creation, and a publication only when its license needs an entry.
 - A publication takes longer, because it copies the data once, and it stores the data twice during the grace period.
 - Every reader of a private dataset's storage, the CI workflows in `nemarDatasets/.github` included, has to ask for the location.
 - An existing private dataset moves to `prepublish/` only when its depositor intends to publish it.

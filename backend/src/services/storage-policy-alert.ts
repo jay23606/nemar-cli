@@ -1,7 +1,7 @@
 /**
  * Admin alerts about the shared S3 bucket policy (#2497, ADR 0145).
  *
- * Eight conditions, each logged with a stable tag every time and mailed to
+ * Ten conditions, each logged with a stable tag every time and mailed to
  * the admins at most once a day:
  *
  *  - `near_cap`: a policy write left it above 80% of AWS's 20,480-byte cap,
@@ -23,7 +23,11 @@
  *    dataset of the day, one daily stamp;
  *  - `prepublish_exposed`: a credential or URL for unpublished data was refused
  *    because `prepublish/` was shown not to be private (ADR 0194). A proof that
- *    got no answer is not this.
+ *    got no answer is not this;
+ *  - `promotion_late_failed`: the look at a promoted dataset's staged storage, for a
+ *    file that arrived after its promotion had listed it, failed (keyed per dataset);
+ *  - `promotion_late_kept`: that look found a staged file whose public one has other bytes,
+ *    or an older one that has none, and left both as they are (keyed per dataset). `promotion.ts` sends it once for the same files.
  *
  * Each condition has its own daily key, so one never silences another.
  *
@@ -72,10 +76,20 @@ export type StoragePolicyAlert =
   | { condition: "derivatives_closed"; bytes: number; exactBytes: number; capBytes: number }
   | { condition: "derivatives_full"; bytes: number; capBytes: number }
   | { condition: "derivatives_rewrite_failed"; datasetId: string; reason: string }
-  | { condition: "prepublish_exposed"; reason: string };
+  | { condition: "prepublish_exposed"; reason: string }
+  | { condition: "promotion_late_failed"; datasetId: string; reason: string }
+  | {
+      condition: "promotion_late_kept";
+      datasetId: string;
+      count: number;
+      files: ReadonlyArray<{ key: string; public: "differs" | "missing" }>;
+    };
 
 function alertKey(alert: StoragePolicyAlert): string {
   if (alert.condition === "rollback_incomplete") return `rollback_incomplete:${alert.datasetId}`;
+  if (alert.condition === "promotion_late_failed" || alert.condition === "promotion_late_kept") {
+    return `${alert.condition}:${alert.datasetId}`;
+  }
   if (alert.condition === "near_cap" && isEscalated(alert.bytes, alert.capBytes)) {
     return "near_cap_95";
   }
@@ -155,6 +169,42 @@ function describe(alert: StoragePolicyAlert): {
           "Run nemar admin storage policy rewrite, which puts the prepublish/* entry back, then read the bucket policy for any other statement that allows public reads.",
         ],
       };
+    case "promotion_late_failed":
+      return {
+        subject: `[NEMAR] ALERT: a late file of ${alert.datasetId} may not be in public storage`,
+        headline: `The staged storage of ${alert.datasetId} could not be checked after its publication`,
+        lines: [
+          `What stopped the check: ${alert.reason}.`,
+          "It looks for a file uploaded while the dataset was being published, and copies it to public storage. Nothing was deleted, and it runs again tomorrow.",
+          "Until it succeeds the staged copy must not be deleted: it may be the only one of that file.",
+        ],
+      };
+    case "promotion_late_kept": {
+      const named = (which: "differs" | "missing") =>
+        alert.files.filter((file) => file.public === which).map((file) => file.key);
+      const [differs, missing] = [named("differs"), named("missing")];
+      return {
+        subject: `[NEMAR] ALERT: staged files of ${alert.datasetId} need a decision after its publication`,
+        headline: `${alert.count} staged file(s) of ${alert.datasetId} do not agree with its public files`,
+        lines: [
+          ...(differs.length === 0
+            ? []
+            : [
+                `The public file has other content: ${differs.join(", ")}. If the public file is right, delete the staged one; if the staged one is, copy it over the public one.`,
+              ]),
+          ...(missing.length === 0
+            ? []
+            : [
+                `The public file is missing: ${missing.join(", ")}. If it was deleted on purpose, delete the staged one too; if not, the staged one landed too late to be published, and has to be copied to the public place.`,
+              ]),
+          ...(alert.count > alert.files.length
+            ? [`${alert.count - alert.files.length} more are not named here.`]
+            : []),
+          "Nothing was changed or deleted. The staged copy is kept until each of these is settled; the next daily look then finishes by itself. Section 10 of .context/sts-policy-canary-runbook.md has the commands.",
+          "This mail is sent once for these files.",
+        ],
+      };
+    }
     case "rollback_incomplete":
       return {
         subject: `[NEMAR] ALERT: incomplete rollback of ${alert.datasetId}`,
