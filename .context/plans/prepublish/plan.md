@@ -24,7 +24,7 @@ The live policy shrinks as existing private datasets are migrated, published or 
 Order of release (owner, 2026-12-22): phases 1 to 5 ship in 0.10.80 with the switches off, so that the publication queue is unblocked first.
 Phase 6 follows on its own (#3324) and does not hold them up.
 Until it ships, a dataset in `prepublish/` has no recorded end date, no warning and no upload freeze.
-The owner turns the switch on after the Amazon test of phase 4 passes in production.
+The owner turns the switch on after the Amazon test of phase 4 passes on the dev bucket, and after the other steps of the order in `.context/sts-policy-canary-runbook.md`.
 
 ## Rules every phase keeps
 

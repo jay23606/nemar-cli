@@ -236,6 +236,33 @@ Probes 23 to 25 measure the same copy and download directly wherever the remote 
   These commands were not run against Amazon when this was written; a bucket that puts a retention lock on new objects will refuse the delete until the lock ends.
 - Delete the scratch directory. The tokens expire 15 minutes after they were minted; nothing stores them.
 
+## The order of everything from section 7 on
+
+1. The release with ADR 0194 is live in production: the Worker, and `nemar-cli` on npm.
+2. In [nemarDatasets/.github#194](https://github.com/nemarDatasets/.github/pull/194), move `NEMAR_CLI_REF` to the release's commit, and merge it at once.
+   The workflows before it read and write `<id>/` whatever the location is: an identifier screen of a staged dataset would find nothing to read, and a manifest of a moved one would be written where anybody can read it.
+   Missing recording durations also stay empty for every version that is published before the merge.
+3. Dispatch again the `generate-records.yml` runs made between 1 and 2.
+4. Section 7: steps 1 to 3 and 6 on staging, steps 4 and 5 in production.
+5. Section 8, on staging only: its script refuses production's bucket.
+6. Section 11, on `nemar-dev` and then in production.
+7. From here on, in any order: the deposits switch (end of section 7), and moves (sections 15 to 17).
+   Section 12 comes after the first promotions.
+
+### Rolling the Worker back
+
+A Worker before 0.10.80 ignores `storage_location`: it would send uploads of a staged or moved dataset to `<id>/`, which no policy entry covers, so they would be public; and it would publish a dataset without copying its files.
+Ask first:
+
+```bash
+cd backend
+bunx cfman wrangler --account sccn d1 execute nemar-db --remote -c wrangler-sccn.toml --command \
+  "SELECT storage_location, COUNT(*) AS datasets FROM datasets GROUP BY 1"
+```
+
+While every row says `public` a rollback is safe.
+Once any row says something else, do not go back: turn the switches off and fix forward.
+
 ## 7. Before `PREPUBLISH_DEPOSITS_ENABLED` is turned on (ADR 0194)
 
 A dataset that is not published is stored under `prepublish/<id>/`, and its session policy already lists only its own prefix.
@@ -381,6 +408,7 @@ Expected: the training completes and the download gets the file, the first list 
 The dataset stays staged after the switch is off, because its row says so; the sandbox cleanup removes it.
 
 Section 8 has to pass as well before the switch goes on in production: a deposit that cannot be promoted cannot be published.
+Then the switch is a line in `[vars]` of `backend/wrangler-sccn.toml`, in a reviewed pull request that edits `backend/test/prepublish-switch-flag.test.ts`.
 
 ### What only Amazon can show
 
@@ -739,7 +767,7 @@ With the switch off it makes every check and deletes nothing.
 4. The day after the first run with the switch on, take one dataset with a `source_deleted_at`, get one of its files from a fresh clone, and see that nothing is current under its staged root:
 
    ```bash
-   nemar dataset clone <id> /path/to/scratch/fresh && cd /path/to/scratch/fresh && git annex get <one file>
+   nemar dataset clone <id> --output /path/to/scratch/fresh && cd /path/to/scratch/fresh && git annex get <one file>
    aws s3api list-objects-v2 --bucket nemar --prefix "prepublish/<id>/" --query 'Contents'
    ```
 
@@ -840,7 +868,7 @@ No command of sections 11 to 14 was run against Amazon when this was written.
 
 ## 15. Before the first private dataset is moved (ADR 0194, #3323)
 
-Sections 7, 8 and 11 are done in production: the static entry is in the policy, the promotion was seen on Amazon, and the lifecycle rule is there.
+Steps 1 to 6 of [the order](#the-order-of-everything-from-section-7-on) are done: the dataset workflows ask for the location, the static entry is in production's policy, the promotion was seen on Amazon with the dev bucket, and the lifecycle rule is in production.
 A dataset that is moved can be published only through a promotion, so do not begin before promotion is released.
 
 Datasets that stay where they are, such as a very large deposit, are named in the database and not in a file, because this repository is public:
@@ -874,6 +902,7 @@ nemar admin storage migrate <id> --apply --confirm <id>
 
 The first only looks, and checks every file.
 The second does the next step, and the same command is run again after each wait.
+Before the first `--apply`, tell the depositor to update to `nemar-cli` 0.10.80: an older one cannot upload to the dataset afterward, and may not accept the new place of its files.
 A dataset without an open publication request needs `--publication-intended "<how its depositor said so>"` the first time.
 
 | When | What it must answer | What is true then |
@@ -888,7 +917,7 @@ Then, with an administrator's credentials:
 ```bash
 aws s3api list-objects-v2 --bucket nemar --prefix "<id>/" --query 'Contents'
 aws s3api get-bucket-policy --bucket nemar --query Policy --output text | grep -c '/<id>/\*'
-nemar dataset clone <id> /path/to/scratch/fresh && cd /path/to/scratch/fresh && nemar dataset get
+nemar dataset clone <id> --output /path/to/scratch/fresh && cd /path/to/scratch/fresh && nemar dataset get
 ```
 
 Expected: `null`, `0`, and the files.

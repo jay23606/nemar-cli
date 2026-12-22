@@ -136,10 +136,12 @@ The plan is refused while anything is stored under `prepublish/D/` (`staged-copy
 A delete marker does not clear it: the check lists versions, and only a listing with no version and no marker passes (ADR 0085).
 What to do depends on the dataset's `storage_location`:
 
-- `public`: the staged copy is only the kept copy of a finished promotion.
+- `public`, with a row in `dataset_promotions`: the staged copy is only the kept copy of a finished promotion.
   The owner ends its grace period early for this dataset with `scripts/prepublish-purge.ts`, which removes every version and marker under `prepublish/D/` by version id ([section 14 of the prepublish runbook](sts-policy-canary-runbook.md)); then plan again.
   A clone that has not yet fetched the new `fileprefix` loses its source for the annexed files.
-- `prepublish` or `promoting`: do not delete anything, because `prepublish/D/` is the source copy, and may be the only one.
+- `public`, with a `rolled_back_at` in `dataset_migrations` and no promotion: it is what a move that was taken back left there.
+  `prepublish-purge.ts` refuses it; settle it with the last look of `nemar admin storage migrate <id> --rollback` ([section 16](sts-policy-canary-runbook.md)), then plan again.
+- `prepublish`, `promoting`, `migrating` or `returning`: do not delete anything, because `prepublish/D/` is the source copy, and may be the only one.
   These tools cannot scrub such a dataset; take it to the owner.
 
 A re-plan is refused over an existing `assembled.json` (`assembled-exists`), because it would orphan an assembly; abandon the assembly first (see "Abort points and rollback").
