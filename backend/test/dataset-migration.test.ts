@@ -389,6 +389,10 @@ describe("what it asks before anything is changed", () => {
     ["a request that was published", "UPDATE publication_requests SET status = 'published'"],
     ["an approval that is running", "UPDATE publication_requests SET status = 'approving'"],
     [
+      "an approval that was just sent to its workflow",
+      "UPDATE publication_requests SET approval_dispatched_at = datetime('now')",
+    ],
+    [
       "a publication that has changed something",
       `UPDATE publication_requests SET steps_completed = '["ci_check","s3_public_read"]'`,
     ],
@@ -1640,6 +1644,14 @@ describe("the daily look", () => {
       expect(w.moveRecord(id).emptied_at, id).toBeNull();
     }
     expect(w.moveRecord(all[1] as string).emptied_at).toBeTruthy();
+  });
+
+  test("while nothing was ever moved, it asks S3 for nothing and cannot fail on it", async () => {
+    legacy();
+    fail("ListObjectsV2", 0);
+    const requests = w.s3.log.length;
+    expect(await lookAtMovedDatasets(w.env())).toMatchObject({ looked: 0, failed: 0, unread: 0 });
+    expect(w.s3.log.length).toBe(requests);
   });
 
   test("a folder with old versions and delete markers alone is not one where something is stored", async () => {

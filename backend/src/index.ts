@@ -2352,7 +2352,7 @@ const workerHandlers = recordHandlerFailures({
       // things private again by writing the policy, and mails the administrators; it never copies, deletes or
       // makes anything public. PRODUCTION-ONLY, deliberately NOT in DEV_CRON_ALLOWLIST, and it refuses outside
       // exact production on its own. A listing request for each 1,000 folders of the bucket, two GitHub requests
-      // for each branch, five D1 statements, and more only where something is wrong. It rejects, and so beats `failed`, when a dataset could not be looked at.
+      // for each branch, six D1 statements, and more only where something is wrong. It rejects, and so beats `failed`, when a dataset could not be looked at.
       ctx.waitUntil(
         beat("moved-datasets-look", () => runMovedDatasetsLook(env))
           .then((r) => {

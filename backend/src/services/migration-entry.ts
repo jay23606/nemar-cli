@@ -330,7 +330,7 @@ export interface MovedLookResult {
  *
  * One read of the policy, a listing of the bucket's top-level folders (a request for each 1,000 of them, however
  * many datasets moved), the git-annex branches of {@link LOOK_BRANCHES} datasets, those not looked at for the
- * longest, four D1 statements, and more only for a dataset where something is wrong. It rejects when the folders
+ * longest, five D1 statements, and more only for a dataset where something is wrong. It rejects when the folders
  * could not be listed to the end, or one of these datasets or branches could not be looked at, and says which.
  */
 export async function runMovedDatasetsLook(env: Bindings): Promise<MovedLookResult> {
@@ -396,19 +396,23 @@ export async function lookAtMovedDatasets(env: Bindings): Promise<MovedLookResul
   }
 
   // A folder is named when an object is stored in it now: old versions and delete markers do not count.
-  const folders = await listTopFolders(io);
+  const anyMoved = await env.DB.prepare(
+    "SELECT 1 FROM dataset_migrations WHERE emptied_at IS NOT NULL AND rollback_at IS NULL LIMIT 1",
+  ).first();
+  const folders = anyMoved === null ? new Set<string>() : await listTopFolders(io);
   const { results: moved } = await env.DB.prepare(
     `SELECT m.dataset_id FROM dataset_migrations m JOIN datasets d ON d.dataset_id = m.dataset_id
       WHERE d.storage_location = 'prepublish' AND m.emptied_at IS NOT NULL AND m.rollback_at IS NULL
       ORDER BY m.dataset_id`,
   ).all<{ dataset_id: string }>();
   // The files of every one of them are there, so a listing without it is not one of this bucket's content.
-  if (moved.length > 0 && !folders.has(`${PREPUBLISH_SEGMENT}/`)) {
+  if (anyMoved !== null && moved.length > 0 && !folders.has(`${PREPUBLISH_SEGMENT}/`)) {
     throw new Error(
       `the listing of the bucket names no ${PREPUBLISH_SEGMENT}/ and is not believed`,
     );
   }
-  for (const { dataset_id } of moved) {
+  // One that emptied its old place since the question above is looked at tomorrow; its own last step lists it too.
+  for (const { dataset_id } of anyMoved === null ? [] : moved) {
     result.looked += 1;
     if (!folders.has(migrationRoots(dataset_id).source)) continue;
     try {

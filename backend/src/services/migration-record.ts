@@ -10,6 +10,7 @@ import { NO_PUBLISHING_STARTED_SQL } from "../../../shared/publication-steps.js"
 import { type StorageLocation, parseStorageLocation } from "../../../shared/storage-location.js";
 import { AUDIT_IF_PREVIOUS_CHANGED_SQL, auditLogParams } from "../db/audit-log.js";
 import type { Bindings } from "../types/bindings.js";
+import { approvalInFlightSql } from "./approval-dispatch.js";
 import { DIRECT_PUBLICATION_SQL } from "./direct-publication.js";
 import type { OldCopies } from "./promotion-copy.js";
 import { isExactProduction } from "./repull-switches.js";
@@ -47,9 +48,13 @@ export const EVER_PUBLISHED_SQL = `(d.first_published_at IS NOT NULL OR d.withdr
   OR EXISTS (SELECT 1 FROM publication_requests pr
               WHERE pr.dataset_id = d.dataset_id AND pr.status = 'published'))`;
 
-/** Whether an approval is running, or has changed something and stopped, or a direct publication is running. */
+/**
+ * Whether an approval is running, was just sent to its workflow, or has changed something and stopped, or a direct
+ * publication is running.
+ */
 const BEING_PUBLISHED_SQL = `(EXISTS (SELECT 1 FROM publication_requests pr
-    WHERE pr.dataset_id = d.dataset_id AND (pr.status = 'approving' OR NOT ${NO_PUBLISHING_STARTED_SQL}))
+    WHERE pr.dataset_id = d.dataset_id AND (pr.status = 'approving' OR ${approvalInFlightSql("pr.")}
+      OR NOT ${NO_PUBLISHING_STARTED_SQL}))
   OR ${DIRECT_PUBLICATION_SQL})`;
 
 const EXCEPTED_SQL =

@@ -129,8 +129,11 @@
  *   staged copy cleanup                    about 61: one select, four statements for each of 10 datasets and
  *                                          one for each 50 files deleted; about 1,000 requests to S3 and 80
  *                                          to GitHub (computed, `services/staged-cleanup.ts`)
+ *   look at moved datasets                 6, and more only for a dataset where something is wrong; one S3
+ *                                          request for each 1,000 folders of the bucket once a dataset moved, and
+ *                                          50 to GitHub (computed, `services/migration-entry.ts`)
  *
- * Sum of the stated worst cases (computed, not measured): 673 + 300 + 125 + 108 + 105 + 41 + 61 = 1,413, before
+ * Sum of the stated worst cases (computed, not measured): 673 + 300 + 125 + 108 + 105 + 41 + 61 + 6 = 1,419, before
  * the extra tries, against D1_QUERIES_PER_INVOCATION (1,000). As on the
  * 30-minute tick, the stated bounds do not show the daily tick inside the D1 allowance; the measured
  * 740 calls is the evidence that it has fitted, and the untagged-merge sweep's share is new to it.
