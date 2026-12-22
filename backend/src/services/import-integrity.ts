@@ -21,6 +21,11 @@ import {
   isKeyPresentAtDeclaredSize,
   parseChunkKey,
 } from "../../../shared/annex-key.js";
+import {
+  type StorageRoot,
+  objectsPrefix,
+  storageRootDatasetId,
+} from "../../../shared/storage-location.js";
 import type { Bindings } from "../types/bindings.js";
 import { resolveCurrentVersion } from "./archive-retry.js";
 import { testS3EndpointOverride } from "./environment.js";
@@ -30,6 +35,7 @@ import {
   getManifestCapped,
   listObjectSizeTally,
 } from "./s3.js";
+import { DatasetRowMissingError, type StorageLocationRow, storageRootOf } from "./storage-root.js";
 
 export { annexKeyDeclaredSize, isKeyPresentAtDeclaredSize };
 
@@ -282,7 +288,7 @@ export function versionReadS3Options(env: VersionReadS3Env): PresignedUrlOptions
  *
  * `limits` caps the manifest and bounds each read in time; every scheduled caller passes
  * {@link SCHEDULED_VERSION_READ} (#3300), and a manifest over its cap throws
- * {@link ManifestTooLargeError}.
+ * {@link ManifestTooLargeError}. A dataset with no row throws {@link DatasetRowMissingError}.
  */
 export async function verifyDatasetVersionS3(
   env: Pick<Bindings, "DB"> & VersionReadS3Env,
@@ -291,6 +297,26 @@ export async function verifyDatasetVersionS3(
   limits?: VersionReadLimits,
 ): Promise<DatasetVersionIntegrityResult> {
   return (await verifyDatasetVersionS3WithManifest(env, datasetId, version, limits)).integrity;
+}
+
+/**
+ * {@link verifyDatasetVersionS3} for the sweeps that walk `import_jobs`, whose rows outlive their
+ * `datasets` row (a rolled-back import keeps its job). Such a job has no version and no recorded
+ * location, so it reads as incomplete with nothing present, and no request goes to S3. A throw
+ * instead would drop it from the retry lanes, and its import would never be sent again.
+ */
+export async function verifyImportJobS3(
+  env: Pick<Bindings, "DB"> & VersionReadS3Env,
+  datasetId: string,
+  version?: string,
+  limits?: VersionReadLimits,
+): Promise<DatasetVersionIntegrityResult> {
+  try {
+    return await verifyDatasetVersionS3(env, datasetId, version, limits);
+  } catch (err) {
+    if (err instanceof DatasetRowMissingError) return computeVersionIntegrity(null, new Map());
+    throw err;
+  }
 }
 
 /**
@@ -400,18 +426,19 @@ export interface VersionReadResult {
  */
 async function readManifestFiles(
   options: PresignedUrlOptions,
-  datasetId: string,
+  root: StorageRoot,
   version: string,
   limits: VersionReadLimits | undefined,
 ): Promise<Record<string, ExpectedManifestFile> | null> {
+  const datasetId = storageRootDatasetId(root);
   const maxBytes = limits?.manifestMaxBytes;
   let manifestJson: string | null;
   if (maxBytes === undefined) {
-    manifestJson = await getManifest(options, datasetId, version);
+    manifestJson = await getManifest(options, root, version);
   } else {
     const signal =
       limits?.readTimeoutMs === undefined ? undefined : AbortSignal.timeout(limits.readTimeoutMs);
-    const read = await getManifestCapped(options, datasetId, version, maxBytes, signal);
+    const read = await getManifestCapped(options, root, version, maxBytes, signal);
     if (read !== null && typeof read === "object") {
       throw new ManifestTooLargeError(datasetId, version, read.bytes, maxBytes);
     }
@@ -444,6 +471,20 @@ export async function verifyDatasetVersionS3WithManifest(
 ): Promise<VersionReadResult> {
   const options = versionReadS3Options(env);
 
+  // One read for both facts the row holds: where the data is, and the version when none was named.
+  const row = await env.DB.prepare(
+    `SELECT dataset_id, storage_location, latest_version_doi,
+              (SELECT version FROM dataset_versions dv WHERE dv.dataset_id = datasets.dataset_id
+               ORDER BY created_at DESC LIMIT 1) AS recorded_version
+         FROM datasets WHERE dataset_id = ?`,
+  )
+    .bind(datasetId)
+    .first<
+      StorageLocationRow & { latest_version_doi: string | null; recorded_version: string | null }
+    >();
+  if (!row) throw new DatasetRowMissingError(datasetId);
+  const root = storageRootOf(row);
+
   let resolvedVersion = version ?? null;
   if (!resolvedVersion) {
     // Both columns, one rule (`resolveCurrentVersion`). Reading only
@@ -454,26 +495,18 @@ export async function verifyDatasetVersionS3WithManifest(
     // and could never reach a `data_complete` verdict for one. The version
     // artifact it goes on to read exists for those deposits: the manifest job
     // that wrote it is the same step that inserted the `dataset_versions` row.
-    const row = await env.DB.prepare(
-      `SELECT latest_version_doi,
-              (SELECT version FROM dataset_versions dv WHERE dv.dataset_id = datasets.dataset_id
-               ORDER BY created_at DESC LIMIT 1) AS recorded_version
-         FROM datasets WHERE dataset_id = ?`,
-    )
-      .bind(datasetId)
-      .first<{ latest_version_doi: string | null; recorded_version: string | null }>();
-    resolvedVersion = row ? resolveCurrentVersion(row) : null;
+    resolvedVersion = resolveCurrentVersion(row);
   }
 
   const expected = resolvedVersion
-    ? await readManifestFiles(options, datasetId, resolvedVersion, limits)
+    ? await readManifestFiles(options, root, resolvedVersion, limits)
     : null;
 
   const manifest =
     expected && resolvedVersion ? { version: resolvedVersion, files: expected } : null;
   const listing = await listObjectSizeTally(
     options,
-    `${datasetId}/objects/`,
+    objectsPrefix(root),
     manifestLookupFilter(manifest?.files ?? null),
     limits?.readTimeoutMs,
   );

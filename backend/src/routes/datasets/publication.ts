@@ -27,7 +27,7 @@ import {
   reproducibilityOf,
 } from "../../../../shared/publication-review.js";
 import {
-  PRE_PUBLICATION_STEPS,
+  NO_PUBLISHING_STARTED_SQL,
   publishingHasStarted,
 } from "../../../../shared/publication-steps.js";
 import {
@@ -52,6 +52,11 @@ import {
 import { reconcileAttestationUpstream } from "../../services/attestation-upstream";
 import { centralCheckDispatchOn } from "../../services/central-check-dispatch";
 import { isValidDatasetId } from "../../services/datasetId";
+import {
+  NOT_TURNED_PUBLIC,
+  claimDirectPublication,
+  releaseDirectPublication,
+} from "../../services/direct-publication";
 import { testS3EndpointOverride } from "../../services/environment";
 import { isExemplarPublishAllowed } from "../../services/exemplar";
 import {
@@ -79,7 +84,10 @@ import { licenseNoticeLines, permissionFactOf } from "../../services/license-per
 import { bidsValidationGatesPublication } from "../../services/mirror-bids-validation";
 import { readReviewIntent } from "../../services/pr-review-eligibility";
 import { ownedHere } from "../../services/pr-review-queue";
+import { refuseMoveBegun, refuseUnpromoted } from "../../services/prepublish";
 import { isAnsweredDenial } from "../../services/previous-denial";
+import { type PromotionStatus, promotionStatus } from "../../services/promotion";
+import { MAY_TURN_PUBLIC_SQL } from "../../services/public-root-entry";
 import { errorWords } from "../../services/publication-review-log";
 import { ROW_COLUMNS, rowViewOf, toRow } from "../../services/publication-review-rows";
 import {
@@ -90,6 +98,7 @@ import {
 import { mirrorReconcileRemovals, resolveRepoCollaborators } from "../../services/repo-spec";
 import { markDatasetPrivate, markDatasetPublic } from "../../services/s3";
 import { alertIfPolicyFull, policyWriteContext } from "../../services/storage-policy-alert";
+import { storageRootOf } from "../../services/storage-root.js";
 import { checkSubmissionGate } from "../../services/submission-gate";
 import { SUBMISSION_POLICY_URL } from "../../services/submission-minimums";
 import {
@@ -176,31 +185,7 @@ function blockMessage(
   return "Publication request blocked.";
 }
 
-/**
- * {@link publishingHasStarted} as terms of a conditional UPDATE, so the write
- * re-reads the row it is about to end. The step names are this repository's own
- * constants, never request input. Malformed `steps_completed` reads as no steps,
- * as it does in `hasStartedPublishing`.
- *
- * The two agree on every well-formed row (a JSON array of step names), and a test holds them
- * together over every step name, `current_step` and the malformed shapes. They differ on one
- * kind of row, and in the safe direction: a `steps_completed` that is valid JSON but not an array
- * of strings (an object, a scalar string or number, a nested array or object as an element) counts
- * as STARTED here, because `json_each` reads every value it holds, whereas `hasStartedPublishing`
- * ignores it. JSON `null` and a `null` element are the exception: `json_each` yields NULL for
- * them, and `NULL NOT IN (...)` is not true, so they are NOT started in either.
- * This statement therefore only ever refuses where the function would have allowed, never the
- * reverse, and it is not aligned the other way: `hasStartedPublishing` also decides which gates a
- * resume may skip, where treating an unreadable row as started would widen an exemption.
- */
-const PRE_PUBLICATION_STEPS_SQL = PRE_PUBLICATION_STEPS.map((step) => `'${step}'`).join(", ");
-export const NO_PUBLISHING_STARTED_SQL = `(
-  NOT EXISTS (
-    SELECT 1 FROM json_each(CASE WHEN json_valid(steps_completed) THEN steps_completed ELSE '[]' END)
-    WHERE value NOT IN (${PRE_PUBLICATION_STEPS_SQL})
-  )
-  AND (current_step IS NULL OR current_step = '' OR current_step IN (${PRE_PUBLICATION_STEPS_SQL}))
-)`;
+export { NO_PUBLISHING_STARTED_SQL };
 
 export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
   // ============================================================================
@@ -1073,6 +1058,18 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
       );
     }
 
+    // Read only while a run may be moving it; a failed read costs this field and not the status.
+    let promotion: PromotionStatus | null = null;
+    if (request.status !== "published" && request.status !== "denied") {
+      try {
+        promotion = await promotionStatus(db, datasetId);
+      } catch (err) {
+        console.error(
+          `[publish-status] could not read the promotion of ${datasetId}: ${errorWords(err)}`,
+        );
+      }
+    }
+
     // A request closed for license evidence says what to send even when its review's report does
     // not carry the lineage: the message it was closed with, built from the same closed words.
     if (
@@ -1136,6 +1133,9 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
       steps_completed: JSON.parse(request.steps_completed || "[]"),
       current_step: request.current_step,
       last_error: request.last_error,
+      // Where a promotion stands (ADR 0194), and the only place that names the file it stopped at:
+      // `last_error` is printed by a workflow in a public repository, and this field is not.
+      ...(promotion === null ? {} : { promotion }),
       updated_at: request.updated_at,
       // The record of the newest reported review, with the lines every surface prints for it.
       review_record: reviewRecord,
@@ -1521,7 +1521,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
     // Fetch dataset with ownership check
     const dataset = await db
       .prepare(`
-        SELECT id, dataset_id, name, owner_user_id, github_repo, visibility, is_sandbox, anonymous, source
+        SELECT id, dataset_id, storage_location, name, owner_user_id, github_repo, visibility, is_sandbox, anonymous, source
         FROM datasets
         WHERE dataset_id = ? AND status = 'active'
       `)
@@ -1529,6 +1529,7 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
       .first<{
         id: number;
         dataset_id: string;
+        storage_location: string;
         name: string;
         owner_user_id: number;
         github_repo: string | null;
@@ -1589,6 +1590,9 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
       );
     }
 
+    const unpromoted = refuseUnpromoted(dataset);
+    if (unpromoted) return c.json(unpromoted, 409);
+
     // Validate GitHub repo exists
     if (!dataset.github_repo) {
       return c.json(
@@ -1606,100 +1610,42 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
       return c.json({ error: "Invalid GitHub repository format" }, 500);
     }
 
-    // Step 1: Update GitHub repository visibility.
-    //
-    // This route REFUSES an anonymous deposit outright, 35 lines up (#1408:
-    // ending anonymity has to restore attribution from the depositor's own
-    // dataset_description.json, which only the publication-request flow does).
-    // So `dataset.anonymous` is always 0 here and this always resolves to
-    // public. The call is kept rather than replaced with a literal precisely
-    // BECAUSE it is currently moot: `expectedRepoVisibility` is the one rule
-    // for this field, and if that refusal is ever relaxed, the route stays
-    // correct instead of silently publishing a concealed depositor's
-    // repository. A literal `false` here would be the bug phase 3 found twice.
-    const pat = await getDatasetsToken(c.env);
-    const repoShouldBePrivate =
-      expectedRepoVisibility({ visibility: "public", anonymous: dataset.anonymous }) === "private";
-    const ghResult = await setRepoVisibility(repoName, repoShouldBePrivate, pat);
-    if (!ghResult.ok) {
-      console.error(`GitHub visibility update failed for ${datasetId}:`, ghResult.error);
-      return c.json(
-        {
-          error: "Failed to update GitHub repository visibility",
-          details: ghResult.error,
-          dataset_id: datasetId,
-        },
-        500,
-      );
-    }
-
-    // Step 2: Grant public read by removing the dataset's private carve-out
+    // From here until its row says so, GitHub and the bucket policy are ahead of the database: no move of
+    // its files to `prepublish/` may begin meanwhile, and none may be under way (#3323).
+    const claim = await claimDirectPublication(db, datasetId);
+    if (claim === null) return c.json(refuseMoveBegun(datasetId), 409);
     try {
-      await markDatasetPublic(
-        {
-          bucket: c.env.S3_BUCKET,
-          region: c.env.AWS_REGION,
-          accessKeyId: c.env.AWS_ACCESS_KEY_ID,
-          secretAccessKey: c.env.AWS_SECRET_ACCESS_KEY,
-          endpointUrl: testS3EndpointOverride(c.env),
-        },
-        datasetId,
-        policyWriteContext(c.env),
-      );
-    } catch (s3Error) {
-      await alertIfPolicyFull(c.env, s3Error);
-      const s3Msg = s3Error instanceof Error ? s3Error.message : String(s3Error);
-      console.error(`S3 policy update failed for ${datasetId}:`, s3Msg);
-
-      // Revert GitHub to private on S3 failure
-      const revertResult = await setRepoVisibility(repoName, true, pat);
-      if (revertResult.ok) {
+      // Step 1: Update GitHub repository visibility.
+      //
+      // This route REFUSES an anonymous deposit outright, 35 lines up (#1408:
+      // ending anonymity has to restore attribution from the depositor's own
+      // dataset_description.json, which only the publication-request flow does).
+      // So `dataset.anonymous` is always 0 here and this always resolves to
+      // public. The call is kept rather than replaced with a literal precisely
+      // BECAUSE it is currently moot: `expectedRepoVisibility` is the one rule
+      // for this field, and if that refusal is ever relaxed, the route stays
+      // correct instead of silently publishing a concealed depositor's
+      // repository. A literal `false` here would be the bug phase 3 found twice.
+      const pat = await getDatasetsToken(c.env);
+      const repoShouldBePrivate =
+        expectedRepoVisibility({ visibility: "public", anonymous: dataset.anonymous }) ===
+        "private";
+      const ghResult = await setRepoVisibility(repoName, repoShouldBePrivate, pat);
+      if (!ghResult.ok) {
+        console.error(`GitHub visibility update failed for ${datasetId}:`, ghResult.error);
         return c.json(
           {
-            error: "Failed to update S3 bucket policy, reverted GitHub repository to private",
-            details: s3Msg,
+            error: "Failed to update GitHub repository visibility",
+            details: ghResult.error,
             dataset_id: datasetId,
           },
           500,
         );
       }
 
-      return c.json(
-        {
-          error: "CRITICAL: S3 policy update failed AND GitHub revert failed",
-          details: s3Msg,
-          dataset_id: datasetId,
-          github_visibility: "public",
-          s3_public: false,
-          revert_error: revertResult.error,
-          action_required: `Manually revert GitHub repo to private OR manually add S3 public read policy for ${datasetId}`,
-        },
-        500,
-      );
-    }
-
-    // Step 3: Update database
-    try {
-      await db
-        .prepare(
-          // The stamp rides along with the visibility flip: the triggers
-          // refuse a row that is both anonymous and stamped, so it cannot be
-          // a second statement, and an anonymous deposit goes public without
-          // being attributed (the CASE in FIRST_PUBLICATION_STAMP_SQL).
-          `UPDATE datasets SET visibility = 'public', ${FIRST_PUBLICATION_STAMP_SQL}, updated_at = datetime('now') WHERE id = ?`,
-        )
-        .bind(dataset.id)
-        .run();
-    } catch (dbError) {
-      const dbMsg = dbError instanceof Error ? dbError.message : String(dbError);
-      console.error(`Database update failed for ${datasetId}:`, dbMsg);
-
-      // Revert both GitHub and S3 on database failure
-      const ghRevertResult = await setRepoVisibility(repoName, true, pat);
-
-      let s3Reverted = false;
+      // Step 2: Grant public read by removing the dataset's private carve-out
       try {
-        await markDatasetPrivate(
+        await markDatasetPublic(
           {
             bucket: c.env.S3_BUCKET,
             region: c.env.AWS_REGION,
@@ -1710,83 +1656,155 @@ export function registerPublicationRoutes(datasetRoutes: DatasetsRouter): void {
           datasetId,
           policyWriteContext(c.env),
         );
-        s3Reverted = true;
-      } catch (s3RevertError) {
-        await alertIfPolicyFull(c.env, s3RevertError);
-        console.error(`S3 policy revert failed for ${datasetId}:`, s3RevertError);
+      } catch (s3Error) {
+        await alertIfPolicyFull(c.env, s3Error);
+        const s3Msg = s3Error instanceof Error ? s3Error.message : String(s3Error);
+        console.error(`S3 policy update failed for ${datasetId}:`, s3Msg);
+
+        // Revert GitHub to private on S3 failure
+        const revertResult = await setRepoVisibility(repoName, true, pat);
+        if (revertResult.ok) {
+          return c.json(
+            {
+              error: "Failed to update S3 bucket policy, reverted GitHub repository to private",
+              details: s3Msg,
+              dataset_id: datasetId,
+            },
+            500,
+          );
+        }
+
+        return c.json(
+          {
+            error: "CRITICAL: S3 policy update failed AND GitHub revert failed",
+            details: s3Msg,
+            dataset_id: datasetId,
+            github_visibility: "public",
+            s3_public: false,
+            revert_error: revertResult.error,
+            action_required: `Manually revert GitHub repo to private OR manually add S3 public read policy for ${datasetId}`,
+          },
+          500,
+        );
       }
 
-      return c.json(
-        {
-          error: "CRITICAL: Database update failed, attempted rollback",
-          details: dbMsg,
-          dataset_id: datasetId,
-          github_reverted: ghRevertResult.ok,
-          s3_reverted: s3Reverted,
-          action_required:
-            ghRevertResult.ok && s3Reverted
-              ? "Rollback successful, but database update failed. Contact administrator."
-              : `Manually revert: ${!ghRevertResult.ok ? "GitHub repo to private" : ""} ${!s3Reverted ? "Remove S3 public read policy" : ""}`.trim(),
-        },
-        500,
-      );
-    }
+      // Step 3: Update database
+      try {
+        const published = await db
+          .prepare(
+            // The stamp rides along with the visibility flip: the triggers
+            // refuse a row that is both anonymous and stamped, so it cannot be
+            // a second statement, and an anonymous deposit goes public without
+            // being attributed (the CASE in FIRST_PUBLICATION_STAMP_SQL).
+            //
+            // Only while its files are at rest at its public root (#3323): the claim above keeps a move
+            // from beginning, and this holds for one that began after the claim ran out.
+            `UPDATE datasets SET visibility = 'public', ${FIRST_PUBLICATION_STAMP_SQL}, updated_at = datetime('now') WHERE id = ?
+              AND EXISTS (SELECT 1 FROM datasets d WHERE d.id = datasets.id AND ${MAY_TURN_PUBLIC_SQL})`,
+          )
+          .bind(dataset.id)
+          .run();
+        if ((published.meta.changes ?? 0) === 0) throw new Error(NOT_TURNED_PUBLIC);
+      } catch (dbError) {
+        const dbMsg = dbError instanceof Error ? dbError.message : String(dbError);
+        console.error(`Database update failed for ${datasetId}:`, dbMsg);
 
-    // Step 3.5: Enforce the published-repo spec (epic #713): lock main (branch +
-    // tag ruleset, green-gated), deploy workflows, reconcile collaborators
-    // (owner=maintain, ledger writers=push, strip stray read). Non-fatal: the
-    // dataset is already public at GitHub/S3/D1; a failed step just means
-    // protection may need a retry (surfaced in the response for visibility).
-    let specEnforcement: Awaited<ReturnType<typeof ensureRepoToSpec>> | undefined;
-    try {
-      const { ownerLogin, approvedWriters } = await resolveRepoCollaborators(db, datasetId);
-      specEnforcement = await ensureRepoToSpec(repoName, pat, {
-        // From the same value the repository flip above used. This route
-        // refuses an anonymous deposit outright, so the literal was correct
-        // today -- but it is correct by a guard two hundred lines away rather
-        // than by construction, and that is the shape of the bug the
-        // orchestrator had.
-        bidsGatesRuleset: bidsValidationGatesPublication(dataset),
-        installShims: !centralCheckDispatchOn(c.env, repoName),
-        visibility: repoShouldBePrivate ? "private" : "public",
-        // The row after the update above: a published dataset is given the required review
-        // (ADR 0107). The owner's switch (PR_REVIEW_AUTO_REQUIRE) and the review itself
-        // (PR_REVIEW_ENABLED) gate only the addition of the requirement: without either, a
-        // reviewed dataset's review ruleset is left as it is, and a removal is asked for anyway.
-        review: await readReviewIntent(c.env, datasetId),
-        collaborators: { ownerLogin, approvedWriters },
+        // Revert both GitHub and S3 on database failure
+        const ghRevertResult = await setRepoVisibility(repoName, true, pat);
+
+        let s3Reverted = false;
+        try {
+          await markDatasetPrivate(
+            {
+              bucket: c.env.S3_BUCKET,
+              region: c.env.AWS_REGION,
+              accessKeyId: c.env.AWS_ACCESS_KEY_ID,
+              secretAccessKey: c.env.AWS_SECRET_ACCESS_KEY,
+              endpointUrl: testS3EndpointOverride(c.env),
+            },
+            datasetId,
+            policyWriteContext(c.env),
+          );
+          s3Reverted = true;
+        } catch (s3RevertError) {
+          await alertIfPolicyFull(c.env, s3RevertError);
+          console.error(`S3 policy revert failed for ${datasetId}:`, s3RevertError);
+        }
+
+        return c.json(
+          {
+            error: "CRITICAL: Database update failed, attempted rollback",
+            details: dbMsg,
+            dataset_id: datasetId,
+            github_reverted: ghRevertResult.ok,
+            s3_reverted: s3Reverted,
+            action_required:
+              ghRevertResult.ok && s3Reverted
+                ? "Rollback successful, but database update failed. Contact administrator."
+                : `Manually revert: ${!ghRevertResult.ok ? "GitHub repo to private" : ""} ${!s3Reverted ? "Remove S3 public read policy" : ""}`.trim(),
+          },
+          500,
+        );
+      }
+
+      // Step 3.5: Enforce the published-repo spec (epic #713): lock main (branch +
+      // tag ruleset, green-gated), deploy workflows, reconcile collaborators
+      // (owner=maintain, ledger writers=push, strip stray read). Non-fatal: the
+      // dataset is already public at GitHub/S3/D1; a failed step just means
+      // protection may need a retry (surfaced in the response for visibility).
+      let specEnforcement: Awaited<ReturnType<typeof ensureRepoToSpec>> | undefined;
+      try {
+        const { ownerLogin, approvedWriters } = await resolveRepoCollaborators(db, datasetId);
+        specEnforcement = await ensureRepoToSpec(repoName, pat, {
+          // From the same value the repository flip above used. This route
+          // refuses an anonymous deposit outright, so the literal was correct
+          // today -- but it is correct by a guard two hundred lines away rather
+          // than by construction, and that is the shape of the bug the
+          // orchestrator had.
+          bidsGatesRuleset: bidsValidationGatesPublication(dataset),
+          installShims: !centralCheckDispatchOn(c.env, repoName),
+          visibility: repoShouldBePrivate ? "private" : "public",
+          // The row after the update above: a published dataset is given the required review
+          // (ADR 0107). The owner's switch (PR_REVIEW_AUTO_REQUIRE) and the review itself
+          // (PR_REVIEW_ENABLED) gate only the addition of the requirement: without either, a
+          // reviewed dataset's review ruleset is left as it is, and a removal is asked for anyway.
+          review: await readReviewIntent(c.env, datasetId),
+          collaborators: { ownerLogin, approvedWriters },
+        });
+      } catch (specError) {
+        console.error(`Repo-spec enforcement failed for ${datasetId} (non-fatal):`, specError);
+      }
+      // Mirror reconcile removals into D1 (own try/catch; flags a divergence).
+      await mirrorReconcileRemovals(db, datasetId, specEnforcement?.reconcile);
+
+      // Step 4: Audit log
+      await db
+        .prepare(`
+          INSERT INTO audit_log (user_id, action, resource_type, resource_id, details)
+          VALUES (?, ?, ?, ?, ?)
+        `)
+        .bind(
+          user.id,
+          "dataset_publish",
+          "dataset",
+          datasetId,
+          JSON.stringify({
+            dataset_name: dataset.name,
+            github_repo: dataset.github_repo,
+          }),
+        )
+        .run();
+
+      return c.json({
+        success: true,
+        message: "Dataset published successfully",
+        dataset_id: datasetId,
+        github_url: `https://github.com/${dataset.github_repo}`,
+        s3_url: `https://${c.env.S3_BUCKET}.s3.${c.env.AWS_REGION}.amazonaws.com/${storageRootOf(dataset)}`,
+        spec_enforcement: specEnforcement?.steps,
       });
-    } catch (specError) {
-      console.error(`Repo-spec enforcement failed for ${datasetId} (non-fatal):`, specError);
+    } finally {
+      await releaseDirectPublication(db, claim);
     }
-    // Mirror reconcile removals into D1 (own try/catch; flags a divergence).
-    await mirrorReconcileRemovals(db, datasetId, specEnforcement?.reconcile);
-
-    // Step 4: Audit log
-    await db
-      .prepare(`
-        INSERT INTO audit_log (user_id, action, resource_type, resource_id, details)
-        VALUES (?, ?, ?, ?, ?)
-      `)
-      .bind(
-        user.id,
-        "dataset_publish",
-        "dataset",
-        datasetId,
-        JSON.stringify({
-          dataset_name: dataset.name,
-          github_repo: dataset.github_repo,
-        }),
-      )
-      .run();
-
-    return c.json({
-      success: true,
-      message: "Dataset published successfully",
-      dataset_id: datasetId,
-      github_url: `https://github.com/${dataset.github_repo}`,
-      s3_url: `https://${c.env.S3_BUCKET}.s3.${c.env.AWS_REGION}.amazonaws.com/${datasetId}/`,
-      spec_enforcement: specEnforcement?.steps,
-    });
   });
 }

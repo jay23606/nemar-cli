@@ -5,8 +5,11 @@
  * verbatim.
  */
 
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { AwsClient } from "aws4fetch";
+import { uuidsNamedInRemoteLog } from "../../../shared/annex-remote-log.js";
+import { shellQuote } from "../../../shared/license-file.js";
+import { isStagedObjectsPrefix } from "../../../shared/storage-location.js";
 import { runCommand } from "./run-command.js";
 
 /**
@@ -316,13 +319,109 @@ export function awsCredentialEnv(credentials?: S3Credentials): Record<string, st
   };
 }
 
+/**
+ * What to do about a clone whose remote is not the one the server prepared at a staged prefix: this
+ * folder was set up for another dataset, which happens when an upload stopped, its `.nemar` folder was
+ * deleted and the next upload created a new dataset. git-annex cannot be told to forget a remote
+ * (`renameremote` leaves the name taken, on 10.20261215), so the way out is the other dataset or a copy.
+ */
+async function otherDatasetsRemote(
+  path: string,
+  config: S3RemoteConfig,
+  here: string,
+  prepared: string | null,
+): Promise<string> {
+  const log = await runCommand(["git", "show", "git-annex:remote.log"], { cwd: path });
+  const line = log.stdout.split("\n").find((l) => l.startsWith(`${here} `));
+  const recorded = /(?:^| )fileprefix=(\S+?)\/?(?: |$)/.exec(line ?? "")?.[1];
+  const other = recorded === config.prefix.replace(/\/$/, "") ? undefined : recorded;
+  const otherId = /([a-z]{2}\d{6})\/objects$/.exec(other ?? "")?.[1];
+  return [
+    `this folder's ${config.name} (${here || "no uuid"}) is ${otherId ? `the storage of another dataset, ${otherId}` : "not the one NEMAR prepared for this dataset"}; the one for this dataset is ${prepared ?? "not prepared yet"}. Nothing was sent.`,
+    ...(otherId
+      ? [
+          `  To go on with ${otherId}: delete the .nemar folder here and upload again with --name set to that dataset's exact name ('nemar dataset status ${otherId}' shows it).`,
+        ]
+      : []),
+    "  To upload to this dataset: run this in the folder, which copies the files without the .git and .nemar folders, and upload the copy under the same name:",
+    `    rsync -a --copy-links --exclude=.git --exclude=.nemar ./ ${shellQuote(`../${basename(path)}-copy/`)}`,
+  ].join("\n");
+}
+
+/**
+ * The uuid a new remote on a staged prefix has to take: the one in the marker the server wrote there
+ * (ADR 0194). Upload credentials for a staged dataset may list only its own prefix, and an `initremote`
+ * that is told no uuid, or another one, lists the bucket, which they refuse. A clone that already has
+ * the remote adopts nothing, and its remote has to be the marker's. When the marker cannot be compared,
+ * the reason is the error, because going on could only end in that refusal.
+ */
+async function stagedMarkerUuid(
+  path: string,
+  config: S3RemoteConfig,
+  env: Record<string, string>,
+): Promise<{ adoptUuid?: string } | { error: string; final?: boolean }> {
+  const markerEnv = {
+    ...env,
+    ...(config.testEndpoint ? { [TEST_S3_ENDPOINT_ENV]: config.testEndpoint } : {}),
+  };
+  if (await annexRemoteExists(path, config.name)) {
+    // Enabling it again would point a remote that is another dataset's at this prefix, and record the
+    // files sent there under a uuid the prefix does not have.
+    const here = (
+      await runCommand(["git", "config", "--get", `remote.${config.name}.annex-uuid`], {
+        cwd: path,
+      })
+    ).stdout.trim();
+    const marker = await readBucketAnnexUuid({ ...config, env: markerEnv });
+    if ("error" in marker) {
+      return {
+        error: `the annex-uuid marker of s3://${config.bucket}/${config.prefix}/ could not be read (${marker.error})`,
+      };
+    }
+    if (marker.uuid === here) return {};
+    return {
+      error: await otherDatasetsRemote(path, config, here, marker.uuid),
+      final: true,
+    };
+  }
+  const origin = await fetchOriginAnnexBranch(path);
+  const preflight = await preflightBucketAnnexUuid(path, {
+    bucket: config.bucket,
+    prefix: config.prefix,
+    region: config.region,
+    originAnnex: origin.state,
+    remoteName: config.name,
+    env: markerEnv,
+    adoptWhenNothingPushed: true,
+  });
+  switch (preflight.kind) {
+    case "adopt":
+      return { adoptUuid: preflight.bucketUuid };
+    case "conflict":
+      return { error: preflight.detail };
+    case "unchecked":
+      return { error: `${preflight.reason}${origin.error ? ` (${origin.error})` : ""}` };
+    case "clear":
+      return preflight.bucketUuid === null
+        ? {
+            error: `NEMAR has not prepared s3://${config.bucket}/${config.prefix}/ for an upload (it has no annex-uuid marker). If running the command again does not help, write to support@nemar.org`,
+          }
+        : {}; // The branch just fetched records it: enabled, not initialized.
+  }
+}
+
 export async function configureS3Remote(
   path: string,
   config: S3RemoteConfig,
   credentials: S3Credentials,
   warn = console.warn,
   options?: { adoptUuid?: string },
-): Promise<{ success: boolean; error?: string }> {
+): Promise<{
+  success: boolean;
+  error?: string;
+  /** Running the same command again meets the same error. */
+  final?: boolean;
+}> {
   const env: Record<string, string> = {
     AWS_ACCESS_KEY_ID: credentials.accessKeyId,
     AWS_SECRET_ACCESS_KEY: credentials.secretAccessKey,
@@ -341,6 +440,13 @@ export async function configureS3Remote(
     warn(`Warning: could not set remote.origin.annex-ignore: ${configResult.stderr.trim()}`);
   }
 
+  let adoptUuid = options?.adoptUuid;
+  if (isStagedObjectsPrefix(config.prefix) && adoptUuid === undefined) {
+    const marker = await stagedMarkerUuid(path, config, env);
+    if ("error" in marker) return { success: false, ...marker };
+    adoptUuid = marker.adoptUuid;
+  }
+
   try {
     const { expectedS3Remote, verifyExpectedRemotes } = await import("./remote-verify.js");
     const configured = await initOrEnableSpecialRemote(
@@ -349,7 +455,7 @@ export async function configureS3Remote(
       configureS3RemoteArgs(config),
       env,
       warn,
-      options,
+      { adoptUuid },
     );
     if (!configured.success) return configured;
     // An existing remote was enabled (an upload resumed, a push from a clone): git-annex
@@ -406,13 +512,21 @@ export async function clearAnnexCredentials(path: string): Promise<void> {
  *
  * Returns success even if the remote doesn't exist (old datasets without S3 remote),
  * so callers don't need to handle backward compatibility.
+ *
+ * `listed` is where the server says the objects are, when the caller asked. A clone from before its dataset
+ * was published takes the new place first, and is not enabled when it cannot (`beforeEnablingRemote`).
  */
 export async function enableS3Remote(
   path: string,
   remoteName = "nemar-s3",
   credentials?: S3Credentials,
+  listed?: Pick<S3RemoteConfig, "bucket" | "prefix" | "region">,
 ): Promise<{ success: boolean; enabled: boolean; error?: string }> {
   try {
+    const { beforeEnablingRemote } = await import("./remote-verify.js");
+    const before = await beforeEnablingRemote(path, remoteName, listed);
+    if ("problem" in before) return { success: false, enabled: false, error: before.problem };
+    if (before.next === "enabled") return { success: true, enabled: true };
     const env = awsCredentialEnv(credentials) ?? {};
 
     const { stderr, exitCode } = await runCommand(["git", "annex", "enableremote", remoteName], {
@@ -649,36 +763,7 @@ export async function selectAnnexS3Remote(
 // The bucket's annex-uuid against the git-annex branch (#1320)
 // ---------------------------------------------------------------------------
 
-/**
- * The uuids the git-annex branch's `remote.log` currently names `name`. A uuid appears once per
- * change to its configuration, and the line with the latest timestamp is its current one, so a
- * remote renamed away from `name` no longer counts. Pure, for the test.
- */
-export function uuidsNamedInRemoteLog(remoteLog: string, name: string): string[] {
-  const latest = new Map<string, { at: number; order: number; fields: Map<string, string> }>();
-  let order = 0;
-  for (const line of remoteLog.split("\n")) {
-    const tokens = line.trim().split(/\s+/).filter(Boolean);
-    if (tokens.length < 2) continue;
-    const uuid = tokens[0] as string;
-    const fields = new Map<string, string>();
-    for (const token of tokens.slice(1)) {
-      const eq = token.indexOf("=");
-      if (eq > 0) fields.set(token.slice(0, eq), token.slice(eq + 1));
-    }
-    const at = Number.parseFloat((fields.get("timestamp") ?? "").replace(/s$/, ""));
-    const stamp = Number.isFinite(at) ? at : Number.NEGATIVE_INFINITY;
-    order += 1;
-    const prior = latest.get(uuid);
-    if (!prior || stamp > prior.at || (stamp === prior.at && order > prior.order)) {
-      latest.set(uuid, { at: stamp, order, fields });
-    }
-  }
-  return [...latest.entries()]
-    .filter(([, entry]) => entry.fields.get("name") === name)
-    .map(([uuid]) => uuid)
-    .sort();
-}
+export { uuidsNamedInRemoteLog };
 
 /** The bucket marker compared with the UUIDs recorded in Git. */
 export type AnnexUuidPreflight =
@@ -734,12 +819,19 @@ function manualAnnexUuidAdoption(
   return `${markerNeeded}Delete nothing. Once a person has confirmed that no clone records ${uuid} for another remote, adopt it by hand in a clone of origin with its git-annex branch fetched: git annex initremote ${name} ${remoteArgs.join(" ")} uuid=${uuid}, then git push origin git-annex, then re-run. Otherwise reconcile per nemarOrg/nemar-cli#1320.`;
 }
 
-/** The rules of “An orphaned annex-uuid marker is adopted, never deleted”. */
+/**
+ * The rules of “An orphaned annex-uuid marker is adopted, never deleted”, and one of its own for a
+ * staged prefix, whose marker is no orphan: the server wrote it for whoever sets the remote up first
+ * (ADR 0165, amendment of 2026-12-21). So it is adopted even when origin has a git-annex branch that
+ * names no such remote, which is what a deposit with no data file leaves. Two clones that do so take
+ * the same uuid, and are the same remote.
+ */
 function decideAnnexUuidPreflight(args: {
   bucketUuid: string | null;
   branchUuids: string[];
   originHasAnnexBranch: boolean;
   adopt: boolean;
+  assigned: boolean;
   remoteArgs: string[];
   name: string;
 }): AnnexUuidPreflight {
@@ -749,7 +841,7 @@ function decideAnnexUuidPreflight(args: {
     return { kind: "clear", bucketUuid };
   }
   const recovery = manualAnnexUuidAdoption(bucketUuid, remoteArgs, name);
-  if (branchUuids.length === 0 && args.originHasAnnexBranch) {
+  if (branchUuids.length === 0 && args.originHasAnnexBranch && !args.assigned) {
     return {
       kind: "unchecked",
       reason: `Bucket ${bucketUuid}; branch none. Origin has a git-annex branch. ${recovery}`,
@@ -1037,11 +1129,13 @@ export async function preflightBucketAnnexUuid(
     ["git", "rev-parse", "--verify", "--quiet", "refs/remotes/origin/git-annex"],
     { cwd: datasetPath },
   );
+  const assigned = args.adoptWhenNothingPushed === true && isStagedObjectsPrefix(prefix);
   return decideAnnexUuidPreflight({
     bucketUuid,
     branchUuids: branch.uuids,
     originHasAnnexBranch: args.originAnnex === "merged" || originBranch.exitCode === 0,
-    adopt: args.adoptWhenNothingPushed === true && originBranch.exitCode === 1,
+    adopt: assigned || (args.adoptWhenNothingPushed === true && originBranch.exitCode === 1),
+    assigned,
     remoteArgs,
     name,
   });

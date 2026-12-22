@@ -21,7 +21,7 @@
  * Also pinned: the shape of the two inline STS policies (services/sts.ts), which
  * is what the credentials can actually do once issued. NOTE for #308's
  * "upload credentials cannot read" item: that is not today's contract. The
- * upload policy deliberately grants GetObject and HeadObject too, because
+ * upload policy deliberately grants GetObject too, because
  * git-annex checks for existing content before it pushes (see the docblock on
  * generateUploadPolicy). What is pinned is the real boundary: the exact
  * action set on each resource of each policy, so one dataset's `objects/`
@@ -36,6 +36,7 @@
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Hono } from "hono";
+import { publicStorageRoot, storageRoot } from "../../shared/storage-location";
 import { datasetRoutes } from "../src/routes/datasets";
 import { generateDownloadPolicy, generateUploadPolicy } from "../src/services/sts";
 import { hashApiKey } from "../src/services/token";
@@ -276,30 +277,57 @@ describe("the inline STS policies bound what an issued credential can do", () =>
     statements(policy).map((s) => [s.Resource, actions(s)]);
 
   test("the upload policy grants exactly these actions on exactly these resources", () => {
-    const policy = generateUploadPolicy(BUCKET, DATASET);
+    const policy = generateUploadPolicy(BUCKET, publicStorageRoot(DATASET));
     for (const s of statements(policy)) expect(s.Effect).toBe("Allow");
-    // GetObject and HeadObject are deliberate (git-annex checks for content
-    // before it pushes); an added action, such as DeleteObject on either
-    // statement, is a wider credential and has to change this line.
+    // GetObject is deliberate (it also authorizes the HEAD git-annex checks for
+    // content with); an added action, such as DeleteObject on either statement,
+    // is a wider credential and has to change this line.
     expect(grants(policy)).toEqual([
-      [OBJECTS_ARN, ["s3:GetObject", "s3:HeadObject", "s3:PutObject"]],
+      [OBJECTS_ARN, ["s3:GetObject", "s3:PutObject"]],
       [BUCKET_ARN, ["s3:CreateBucket", "s3:GetBucketLocation", "s3:ListBucket"]],
     ]);
   });
 
   test("the download policy grants exactly these actions on exactly these resources", () => {
-    const policy = generateDownloadPolicy(BUCKET, DATASET);
+    const policy = generateDownloadPolicy(BUCKET, publicStorageRoot(DATASET));
     for (const s of statements(policy)) expect(s.Effect).toBe("Allow");
     expect(grants(policy)).toEqual([
-      [OBJECTS_ARN, ["s3:GetObject", "s3:HeadObject"]],
+      [OBJECTS_ARN, ["s3:GetObject"]],
       [BUCKET_ARN, ["s3:ListBucket"]],
     ]);
   });
 
+  test.each([
+    ["upload", generateUploadPolicy, ["s3:PutObject", "s3:GetObject"]],
+    ["download", generateDownloadPolicy, ["s3:GetObject"]],
+  ] as const)(
+    "the %s policy of a staged dataset lists its own objects and nothing else",
+    (_kind, generate, objectActions) => {
+      expect(JSON.parse(generate(BUCKET, storageRoot(DATASET, "prepublish")))).toEqual({
+        Version: "2012-10-17",
+        Statement: [
+          {
+            Sid: expect.any(String),
+            Effect: "Allow",
+            Action: objectActions,
+            Resource: `${BUCKET_ARN}/prepublish/${DATASET}/objects/*`,
+          },
+          {
+            Sid: expect.any(String),
+            Effect: "Allow",
+            Action: "s3:ListBucket",
+            Resource: BUCKET_ARN,
+            Condition: { StringLike: { "s3:prefix": `prepublish/${DATASET}/objects/*` } },
+          },
+        ],
+      });
+    },
+  );
+
   test("no resource in either policy has a wildcard ahead of the dataset prefix", () => {
     for (const policy of [
-      generateUploadPolicy(BUCKET, DATASET),
-      generateDownloadPolicy(BUCKET, DATASET),
+      generateUploadPolicy(BUCKET, publicStorageRoot(DATASET)),
+      generateDownloadPolicy(BUCKET, publicStorageRoot(DATASET)),
     ]) {
       for (const s of statements(policy)) {
         // Everything ahead of "/objects/" (or the whole ARN, for the bucket

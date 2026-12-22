@@ -709,7 +709,11 @@ export interface DoiStepResult {
 export type VisibilityStepResult =
   | { status: "planned" }
   | { status: "ok" }
-  | { status: "failed"; stage: "not_found" | "no_repo" | "invalid_repo" | "github"; error: string }
+  | {
+      status: "failed";
+      stage: "not_found" | "no_repo" | "invalid_repo" | "not_promotable" | "github";
+      error: string;
+    }
   | { status: "failed"; stage: "s3"; error: string; githubReverted: boolean; revertError?: string }
   | {
       status: "failed";
@@ -885,7 +889,7 @@ export interface ResetTestDatasetResponse {
   message: string;
   success: boolean;
   github_ssh_url: string;
-  steps: { s3_deleted: number; github_recreated: boolean; d1_cleaned: boolean };
+  steps: { s3_deleted: number; s3_failed?: number; github_recreated: boolean; d1_cleaned: boolean };
 }
 
 /**

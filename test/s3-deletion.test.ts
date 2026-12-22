@@ -1,6 +1,6 @@
 /** Exercise S3 deletion and prefix listing against the loopback S3 stand-in. */
 
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import {
   deleteDatasetObjects,
   deleteObjects,
@@ -108,6 +108,70 @@ describe("S3 deletion - deleteDatasetObjects", () => {
     await expect(deleteDatasetObjects(s3Opts, "../escape", false, [])).rejects.toThrow(
       "Invalid dataset ID for deletion",
     );
+  });
+});
+
+describe("S3 deletion - both roots of a dataset", () => {
+  const ID = "xx000001";
+  const NEIGHBOR = "xx000002";
+  const FOLDER = `nemar-floor_1.0.0_v1.0.0_zarr_job_${"a".repeat(24)}`;
+  const at = (root: string, id: string) => [
+    `${root}${id}/objects/blob`,
+    `${root}${id}/version/v1.0.0.json`,
+    `${root}${id}/nemar-derivatives/${FOLDER}/kept.json`,
+    `${root}${id}/nemar-derivatives/other/gone.json`,
+  ];
+  const own = [...at("prepublish/", ID), ...at("", ID)];
+  const neighbor = [...at("prepublish/", NEIGHBOR), ...at("", NEIGHBOR)];
+  const keptUnder = (root: string) => `${root}${ID}/nemar-derivatives/${FOLDER}/kept.json`;
+
+  const stored = async () =>
+    [
+      ...(await listObjectKeys(s3Options(), "prepublish/")),
+      ...(await listObjectKeys(s3Options(), "xx")),
+    ].sort();
+
+  beforeEach(() => putTestObjects([...own, ...neighbor]));
+  afterEach(() => s3.clearFaults());
+
+  test("clears both, and leaves a neighboring dataset's objects under both", async () => {
+    const result = await deleteDatasetObjects(s3Options(), ID, false, []);
+    expect(result).toEqual({ deleted: own.length, failed: [] });
+    expect(await stored()).toEqual([...neighbor].sort());
+  });
+
+  test("a kept derivative folder survives under both", async () => {
+    const result = await deleteDatasetObjects(s3Options(), ID, false, [
+      `${ID}/nemar-derivatives/${FOLDER}/`,
+    ]);
+    expect(result).toEqual({ deleted: own.length - 2, failed: [] });
+    expect(await stored()).toEqual([...neighbor, keptUnder("prepublish/"), keptUnder("")].sort());
+  });
+
+  test.each([
+    ["staged", "prepublish/", ""],
+    ["public", "", "prepublish/"],
+  ])(
+    "the %s root cannot be listed: reported, and the other is still cleared",
+    async (_name, bad, good) => {
+      s3.inject("ListObjectsV2", { code: "AccessDenied", status: 403, key: `${bad}${ID}/` });
+      const result = await deleteDatasetObjects(s3Options(), ID, false, []);
+      s3.clearFaults();
+      expect(result.deleted).toBe(4);
+      expect(result.failed.map((f) => f.key)).toEqual([`${bad}${ID}/*`]);
+      expect(result.failed[0]?.error).toContain("403");
+      expect(await stored()).toEqual([...neighbor, ...at(bad, ID)].sort());
+      expect(await listObjectKeys(s3Options(), `${good}${ID}/`)).toEqual([]);
+    },
+  );
+
+  test("a delete refused under one root is reported by key, and the other root is still cleared", async () => {
+    const refused = `prepublish/${ID}/objects/blob`;
+    s3.inject("DeleteObjectsItem", { code: "AccessDenied", status: 403, key: refused });
+    const result = await deleteDatasetObjects(s3Options(), ID, false, []);
+    expect(result.deleted).toBe(own.length - 1);
+    expect(result.failed.map((f) => f.key)).toEqual([refused]);
+    expect(await stored()).toEqual([...neighbor, refused].sort());
   });
 });
 

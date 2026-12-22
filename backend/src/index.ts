@@ -143,6 +143,7 @@ import {
 import { handleInboundEmail } from "./services/inbound-mail";
 import { manifestIntegritySweep } from "./services/manifest-sweep";
 import { MESH_SYNC_CRON, meshCronLogLine, runMeshSyncCron } from "./services/mesh/cron";
+import { runMovedDatasetsLook } from "./services/migration-entry";
 import { runNeurobagelReconcileCron } from "./services/neurobagel-hooks";
 import {
   runNeurobagelVerificationSweepCron,
@@ -153,6 +154,7 @@ import { logoutTickLogLine, runOidcLogoutRetryTick } from "./services/oidc-logou
 import { sweepStuckPullRequestChecks } from "./services/pr-check-sweep";
 import { sweepUntaggedMerges } from "./services/pr-merge-tag-sweep";
 import { sweepStalePrReviews } from "./services/pr-review";
+import { runPromotionLateCheck } from "./services/promotion";
 import type { GateDefer } from "./services/public-gate";
 import { resumeCappedDenials, sendAutoDenyDigest } from "./services/publication-auto-deny";
 import { sweepPublicationReviews } from "./services/publication-review";
@@ -164,6 +166,7 @@ import { dispatchQueueBatch } from "./services/queue-dispatch";
 import { runRecordingStatsSweepCron } from "./services/recording-stats-sweep";
 import { isExactProduction } from "./services/repull-switches";
 import { runSignalDefaultsSweepCron } from "./services/signal-defaults-sweep";
+import { runStagedCleanup } from "./services/staged-cleanup";
 import {
   FIRST_WARNING_DAYS,
   STALENESS_LIMIT_DAYS,
@@ -2291,6 +2294,80 @@ const workerHandlers = recordHandlerFailures({
             err instanceof Error ? (err.stack ?? err.message) : err,
           ),
         ),
+      );
+
+      // #3322 (ADR "Unpublished data lives under one `prepublish/` prefix and is promoted at
+      // publication"): one look at the staged storage of each dataset promoted more than two hours
+      // ago, for a file an upload session from before the promotion wrote after it was listed. It
+      // copies what it finds to the dataset's public storage and never deletes. It WRITES to the
+      // bucket and mails the administrators when it cannot: PRODUCTION-ONLY, deliberately NOT in
+      // DEV_CRON_ALLOWLIST, and it refuses outside production on its own. At most 10 datasets, two
+      // minutes and 1,000 requests to S3 a run, and about 41 D1 statements. It rejects, and so
+      // beats `failed`, when a dataset could not be checked; that one is tried again the next day.
+      ctx.waitUntil(
+        beat("promotion-late-check", () => runPromotionLateCheck(env))
+          .then((r) => {
+            if (r.checked + r.unfinished + r.kept > 0) {
+              console.log(
+                `[promotion] late check: checked ${r.checked}, copied for ${r.copied}, unfinished ${r.unfinished}, kept ${r.kept}`,
+              );
+            }
+          })
+          .catch((err) =>
+            console.error(
+              "[promotion] late check failed:",
+              err instanceof Error ? (err.stack ?? err.message) : err,
+            ),
+          ),
+      );
+
+      // #3323 (the same ADR): the staged copy of each dataset promoted 14 days ago or longer, one file
+      // at a time, each only when its public counterpart answers for it. It DELETES from the bucket (a
+      // plain delete, the versions stay), may write to a dataset's git-annex branch, and mails the
+      // administrators: PRODUCTION-ONLY, deliberately NOT in DEV_CRON_ALLOWLIST, and it refuses outside
+      // exact production on its own. Unless the owner's PREPUBLISH_CLEANUP_ENABLED is "1" it only counts.
+      // At most 10 datasets, two minutes and about 1,000 requests to S3 a run, with about 60 D1
+      // statements and 80 GitHub requests. It rejects, and so beats `failed`, when a staged copy could
+      // not be gone through; that one is tried again the next day.
+      ctx.waitUntil(
+        beat("staged-copy-cleanup", () => runStagedCleanup(env))
+          .then((r) => {
+            if (r.files + r.ended + r.counted + r.unfinished + r.kept + r.movedBack > 0) {
+              console.log(
+                `[staged-cleanup] ${r.deleting ? "deleted" : "switch off, would delete"} ${r.files} files (${r.bytes} bytes); ended ${r.ended}, counted ${r.counted}, unfinished ${r.unfinished}, kept ${r.kept}, moved back ${r.movedBack}`,
+              );
+            }
+          })
+          .catch((err) =>
+            console.error(
+              "[staged-cleanup] run failed:",
+              err instanceof Error ? (err.stack ?? err.message) : err,
+            ),
+          ),
+      );
+
+      // #3323 (the same ADR): whether anything was stored at the public root of a private dataset after it
+      // moved to `prepublish/`, whether the bucket policy still keeps private what has to be, and whether the
+      // git-annex branches of the moved ones still name their new place, 25 a day. It makes
+      // things private again by writing the policy, and mails the administrators; it never copies, deletes or
+      // makes anything public. PRODUCTION-ONLY, deliberately NOT in DEV_CRON_ALLOWLIST, and it refuses outside
+      // exact production on its own. A listing request for each 1,000 folders of the bucket, two GitHub requests
+      // for each branch, six D1 statements, and more only where something is wrong. It rejects, and so beats `failed`, when a dataset could not be looked at.
+      ctx.waitUntil(
+        beat("moved-datasets-look", () => runMovedDatasetsLook(env))
+          .then((r) => {
+            if (r.reopened + r.restored + r.misplaced > 0) {
+              console.error(
+                `[storage-migration] looked at ${r.looked}; reopened ${r.reopened}, entries put back ${r.restored}, branches at the old place ${r.misplaced}`,
+              );
+            }
+          })
+          .catch((err) =>
+            console.error(
+              "[storage-migration] look failed:",
+              err instanceof Error ? (err.stack ?? err.message) : err,
+            ),
+          ),
       );
     }
     // #804: refresh per-dataset citation counts from the citations dashboard

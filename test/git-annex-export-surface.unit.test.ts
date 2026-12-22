@@ -111,6 +111,7 @@ const MODULE_EXPORTS: Record<string, string[]> = {
     "xmlText",
   ],
   "remote-verify": [
+    "beforeEnablingRemote",
     "bucketPublicUrls",
     "checkRecordedRemote",
     "defaultExpectedRemotes",
@@ -121,6 +122,7 @@ const MODULE_EXPORTS: Record<string, string[]> = {
     "expectedOpenNeuroPublicRemote",
     "expectedS3Remote",
     "listedPlaceProblem",
+    "placeProblemAfterFetch",
     "remoteLogFields",
     "s3Endpoint",
     "s3RemoteFields",
@@ -338,6 +340,10 @@ const INTERNAL_WIRING = [
   // Whether a remote's recorded bucket and prefix are the place a size-check listing reads
   // (#1934), asked by the upload and the push before the location log is reconciled.
   "listedPlaceProblem",
+  // The same question, asked again once origin's git-annex branch was fetched (#3321).
+  "placeProblemAfterFetch",
+  // What a clone from before its dataset was published does first (#3322); `enableS3Remote` asks it.
+  "beforeEnablingRemote",
   "wayForward",
   "configureS3RemoteArgs",
   "bucketPublicUrls",
