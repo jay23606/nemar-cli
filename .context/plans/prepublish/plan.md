@@ -21,7 +21,9 @@ The live policy shrinks as existing private datasets are migrated, published or 
 | 5 | Migration of existing private datasets that are meant to be published, plus the grace-period delete, which can also end the grace period early for one `public` dataset (by version id, with the owner's go), as a scrub needs | By command, dry run by default | One dataset end to end first; the carve-out is dropped only after the old prefix lists nothing; the early delete refuses a row that is not `public`, and is done when a version listing shows no version and no marker |
 | 6 | The clock: intention to publish at creation, a recorded start, 60 days and 50 GB, warnings, an upload freeze at the end, extensions | Warns and freezes; never deletes | An upload does not reset the clock; an open request pauses it; a failed read never freezes a dataset; mail is production-only |
 
-Order of release: 1 to 6 ship together in 0.10.80 with the switch off.
+Order of release (owner, 2026-12-22): phases 1 to 5 ship in 0.10.80 with the switches off, so that the publication queue is unblocked first.
+Phase 6 follows on its own (#3324) and does not hold them up.
+Until it ships, a dataset in `prepublish/` has no recorded end date, no warning and no upload freeze.
 The owner turns the switch on after the Amazon test of phase 4 passes in production.
 
 ## Rules every phase keeps
