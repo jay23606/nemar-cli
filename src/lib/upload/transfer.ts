@@ -14,7 +14,7 @@ import chalk from "chalk";
 import ora, { type Ora } from "ora";
 import { annexKeyDeclaredSize, annexKeyFieldSize } from "../../../shared/annex-key.js";
 import type { UploaderPreflight } from "../../../shared/identifier-screen-report.js";
-import { StorageLocationError } from "../../../shared/storage-location.js";
+import { StorageLocationError, isStagedObjectsPrefix } from "../../../shared/storage-location.js";
 import { requestUploadCredentials } from "../api/data.js";
 import {
   type PreflightRecording,
@@ -111,6 +111,7 @@ import {
   planCopyBatches,
   renewRetryDelayMs,
   renewRetryLine,
+  renewedLeaseFor,
 } from "./s3-copy-session.js";
 import { type DatasetInfo, FAIL, type Step, ok } from "./types.js";
 
@@ -2393,6 +2394,21 @@ export async function listPendingAtRemote(absolutePath: string, remote: string):
 }
 
 /**
+ * What a copy to `remote` could still send from this clone: annexed paths whose content is here and
+ * that the location log does not record there; and how many more are recorded neither here nor there.
+ */
+export async function listUnsentHere(
+  absolutePath: string,
+  remote: string,
+): Promise<{ unsent: string[]; nowhere: number }> {
+  const pending = await listPendingAtRemote(absolutePath, remote);
+  if (pending.length === 0) return { unsent: [], nowhere: 0 };
+  const notHere = await listAnnexedPathsNotAt(absolutePath, "here");
+  const unsent = pending.filter((path) => !notHere.has(path));
+  return { unsent, nowhere: pending.length - unsent.length };
+}
+
+/**
  * Makes the special remote ready to copy to and says which credentials to use (none
  * for a remote that needs none). `remoteIdentity` describes the effective target without
  * credentials, so a resume can only reuse a stamp for the destination it checked. The
@@ -2482,7 +2498,10 @@ function openS3Remote(
       }
       if ("adopt" in preflight) {
         adoptUuid = preflight.adopt;
-        spinner.text = "Adopting the S3 remote an interrupted upload left (nothing was pushed)";
+        // Every first upload to staged storage adopts: the server wrote the marker (ADR 0194).
+        if (!isStagedObjectsPrefix(config.prefix)) {
+          spinner.text = "Adopting the S3 remote an interrupted upload left (nothing was pushed)";
+        }
       }
     }
     const s3Result = await configureS3Remote(absolutePath, config, credentials, undefined, {
@@ -2490,7 +2509,7 @@ function openS3Remote(
     });
     if (!s3Result.success) {
       spinner.fail(`Failed to configure S3 remote: ${s3Result.error}`);
-      console.log(chalk.dim("  Re-run the command to retry."));
+      if (!s3Result.final) console.log(chalk.dim("  Re-run the command to retry."));
       return FAIL;
     }
     if (adoptUuid) {
@@ -2508,8 +2527,7 @@ function openS3Remote(
       credentials: lease.credentials,
       lease,
       renewLease: async () => {
-        const fresh = await requestUploadCredentials(datasetInfo.dataset_id);
-        return leaseFromResponse(toS3Credentials(fresh.credentials), fresh.credentials.expiration);
+        return renewedLeaseFor(creds.s3, await requestUploadCredentials(datasetInfo.dataset_id));
       },
       // STS credentials authenticate the request but do not identify its destination.
       // Include every effective annex S3 option so a resume against another environment,

@@ -103,7 +103,11 @@ import {
 } from "../lib/admin-command.js";
 import { addCi } from "../lib/api/admin.js";
 import { getCurrentUser } from "../lib/api/auth.js";
-import { requestDownloadCredentials, requestUploadCredentials } from "../lib/api/data.js";
+import {
+  askObjectsPlace,
+  requestDownloadCredentials,
+  requestUploadCredentials,
+} from "../lib/api/data.js";
 import {
   type Collaborator,
   type Dataset,
@@ -228,6 +232,7 @@ import {
   type ExpectedRemotes,
   expectedFromS3Config,
   listedPlaceProblem,
+  placeProblemAfterFetch,
   verifyExpectedRemotes,
 } from "../lib/git-annex/remote-verify.js";
 import {
@@ -372,8 +377,10 @@ import {
 import { s3Inventory } from "../lib/upload/remote-inventory.js";
 import {
   credentialsReceivedLine,
+  isTransientRenewError,
   leaseFromResponse,
   renewRetryLine,
+  renewedLeaseFor,
 } from "../lib/upload/s3-copy-session.js";
 import {
   DEFAULT_UPLOAD_ANNEX_JOBS,
@@ -384,6 +391,7 @@ import {
   createOrResumeDataset,
   formatReconcile,
   initializeAnnexDataset,
+  listUnsentHere,
 } from "../lib/upload/transfer.js";
 import { requireUserDatasetArgs } from "../lib/user-dataset-args.js";
 import { isMirror, refuseMirrorMajor } from "../lib/version-policy.js";
@@ -1014,16 +1022,21 @@ Examples:
       }
 
       // Steps 9 to 11: copy the data to S3, write the NEMAR metadata, save
-      const dataSteps = await runDataSteps({
-        absolutePath,
-        options,
-        dataFiles,
-        filesToUpload,
-        uploadProgress,
-        datasetInfo,
-        coAuthorEnrichment,
-        author,
-      });
+      // A local S3 stand-in, only when a test names one on this machine; unset in every real run.
+      const testEndpoint = loopbackTestEndpoint();
+      const dataSteps = await runDataSteps(
+        {
+          absolutePath,
+          options,
+          dataFiles,
+          filesToUpload,
+          uploadProgress,
+          datasetInfo,
+          coAuthorEnrichment,
+          author,
+        },
+        testEndpoint ? { testEndpoint } : {},
+      );
       if (dataSteps.status === "fail") process.exit(1);
       uploadProgress = dataSteps.value.progress;
 
@@ -3724,6 +3737,11 @@ async function settlePushPrText(options: {
  */
 const isTrunkBranch = (name: string): boolean => name === "main" || name === "master";
 
+/** Whether the server refused because the storage of unpublished data is not private. It says what to do. */
+const isPrepublishNotPrivate = (error: unknown): boolean =>
+  error instanceof ApiError &&
+  (error.rawBody as { code?: unknown } | null | undefined)?.code === "prepublish_not_private";
+
 /**
  * The data copy of `nemar dataset push` and `nemar dataset update` when NEMAR issued upload
  * credentials: the renewing, location-log-driven copy, renewed through the same credentials
@@ -3746,8 +3764,7 @@ async function copyDataWithLease(args: {
     jobs: args.jobs,
     lease: leaseFromResponse(toS3Credentials(creds.credentials), creds.credentials.expiration),
     renewLease: async () => {
-      const fresh = await requestUploadCredentials(datasetId);
-      return leaseFromResponse(toS3Credentials(fresh.credentials), fresh.credentials.expiration);
+      return renewedLeaseFor(creds.s3, await requestUploadCredentials(datasetId));
     },
     onCredentialsRenewed: (count, reason) => {
       spinner.info(`Renewed upload credentials (${reason}; renewal ${count})`);
@@ -3772,12 +3789,7 @@ async function copyDataWithLease(args: {
     }),
     // The remote the copy selected must store to the place that is listed, or its location log
     // would be reconciled with a listing of somewhere else.
-    checkPlace: () =>
-      listedPlaceProblem(cwd, remoteName, {
-        bucket: creds.s3.bucket,
-        prefix: creds.s3.prefix,
-        region: creds.s3.region,
-      }),
+    checkPlace: () => listedPlaceProblem(cwd, remoteName, creds.s3),
     datasetId,
   });
   if (!copied.success) {
@@ -4182,26 +4194,21 @@ Examples:
               );
               stopBeforeChange("  The data files have no remote to go to.");
             }
-            // A remote NEMAR will not vouch for would refuse the copy and the push alike.
-            const vouched = await verifyExpectedRemotes(workDir, updateExpected);
-            if (!vouched.ok) {
-              console.log(chalk.red(`Error: ${vouched.error}`));
-              stopBeforeChange("  NEMAR did not vouch for the data remote.");
-            }
-            // The copy's size check lists where the backend says this dataset's objects are, and
-            // refuses a remote that stores anywhere else; asked here too, on every git-annex
-            // version and for a remote git-annex already verified, so that refusal comes before
-            // the commit.
-            const misplaced = await listedPlaceProblem(workDir, dataRemote, {
-              bucket: updateCreds.s3.bucket,
-              prefix: updateCreds.s3.prefix,
-              region: updateCreds.s3.region,
-            });
+            // Where the backend lists this dataset's objects, asked on every git-annex version and for a
+            // remote git-annex already verified, so a refusal comes before the commit. First, because
+            // a dataset that moved has its new place on origin's git-annex branch, which this takes.
+            const misplaced = await placeProblemAfterFetch(workDir, dataRemote, updateCreds.s3);
             if (misplaced) {
               console.log(chalk.red(`Error: ${misplaced}`));
               stopBeforeChange(
                 "  The data remote does not store where NEMAR lists this dataset's objects.",
               );
+            }
+            // A remote NEMAR will not vouch for would refuse the copy and the push alike.
+            const vouched = await verifyExpectedRemotes(workDir, updateExpected);
+            if (!vouched.ok) {
+              console.log(chalk.red(`Error: ${vouched.error}`));
+              stopBeforeChange("  NEMAR did not vouch for the data remote.");
             }
           }
         } else {
@@ -4670,6 +4677,16 @@ datasetCommand
   )
   .option("--attest", COLLABORATOR_ATTEST_OPTION)
   .addHelpText("before", COLLABORATOR_ATTEST_HELP)
+  .addHelpText(
+    "after",
+    `
+When a change to read takes effect:
+  NEMAR gives no new upload access from that moment. Storage credentials the
+  person already holds keep working until they expire, at most two hours
+  after they were issued, because Amazon cannot end a single session early.
+  In that time they can still upload to this dataset, and to no other.
+  Removing a collaborator works the same way.`,
+  )
   .action(
     async (rawDatasetId, username, access: CollaboratorAccess, options: { attest?: boolean }) => {
       const datasetId = String(rawDatasetId).toLowerCase();
@@ -6611,8 +6628,11 @@ Description:
   anywhere in it, are refused. At a terminal the command asks for what you
   leave out; without one it refuses, before anything is pushed.
 
-  S3 push uses temporary credentials from the NEMAR API. Falls back to
-  environment AWS credentials if not logged in.
+  S3 push uses temporary credentials from the NEMAR API, so sending data
+  needs a sign-in. When the API does not answer, the push uses the AWS
+  credentials in the environment, but only if NEMAR still says where the
+  dataset is stored and this clone's remote stores there. Otherwise it stops
+  before it copies anything. With no data to send, only git is pushed.
 
 Note:
   Direct push to main works for private datasets only. For public
@@ -6700,13 +6720,64 @@ Examples:
         // Get STS credentials for S3 upload
         const pushDatasetId = await getDatasetIdFromRemote(cwd);
         let pushCreds: Awaited<ReturnType<typeof requestUploadCredentials>> | null = null;
-        let credPermissionDenied = false;
+        let credError: unknown = null;
         if (pushDatasetId && isAuthenticated()) {
           spinner = ora("Requesting upload credentials...").start();
           try {
             pushCreds = await requestUploadCredentials(pushDatasetId);
             spinner.succeed(credentialsReceivedLine("Upload", pushCreds.credentials.expiration));
-          } catch (credError) {
+          } catch (error) {
+            credError = error;
+            spinner.warn(`Could not get upload credentials: ${errorDetail(error)}`);
+          }
+        }
+
+        // Without NEMAR's credentials the location log says whether there is anything to send. When there
+        // is not, nothing needs a place to go to, and git is pushed as it would be after a copy.
+        let nothingToSend = false;
+        if (!pushCreds) {
+          const explain = (reason: string, advice: string): void => {
+            console.log(chalk.red(`Error: ${reason}`));
+            console.log(
+              `  Nothing was copied or pushed. ${advice ? `${advice} ` : ""}To push the git changes without the data, run 'nemar dataset push --no-s3'.`,
+            );
+          };
+          const stop = (reason: string, advice: string): never => {
+            explain(reason, advice);
+            process.exit(1);
+          };
+          let held: Awaited<ReturnType<typeof listUnsentHere>>;
+          try {
+            held = await listUnsentHere(cwd, remoteName);
+          } catch (error) {
+            return stop(`Could not read what ${remoteName} already has: ${errorDetail(error)}`, "");
+          }
+          nothingToSend = held.unsent.length === 0;
+          if (nothingToSend) {
+            console.log(chalk.dim(`  No data to send to ${remoteName}; pushing git only.`));
+            if (held.nowhere > 0) {
+              console.log(
+                chalk.yellow(
+                  `  ${held.nowhere} data file(s) are recorded neither here nor at ${remoteName}, so this clone cannot send them.`,
+                ),
+              );
+            }
+          } else if (!pushDatasetId) {
+            stop(
+              "no NEMAR dataset id could be read from the origin remote, so NEMAR cannot say where its data goes.",
+              `If this is not a NEMAR dataset, copy the data with 'git annex copy --to ${remoteName}'.`,
+            );
+          } else if (!isAuthenticated()) {
+            explain(
+              `${held.unsent.length} data file(s) are not at ${remoteName} yet, and you are not signed in.`,
+              "Sign in with 'nemar auth login' and run the push again.",
+            );
+            process.exit(1);
+          } else if (
+            credError instanceof ApiError &&
+            credError.statusCode === 403 &&
+            /collaborator/i.test(credError.message)
+          ) {
             // The backend returns 403 when the user is authenticated but is not
             // a NEMAR collaborator on this dataset. Detect that and call
             // request-access once. Under the publish-gated model (epic #713)
@@ -6714,70 +6785,96 @@ Examples:
             // PR), and a private dataset queues a request for the owner to
             // approve — so the push cannot complete in this run; we report the
             // next step instead of retrying credentials that will still 403.
-            const isCollaboratorError =
-              credError instanceof ApiError &&
-              credError.statusCode === 403 &&
-              /collaborator/i.test(credError.message);
-            if (isCollaboratorError) {
-              spinner.text = "Requesting collaborator access...";
-              try {
-                const accessResult = await requestDatasetAccess(pushDatasetId);
-                if (accessResult.action === "requested") {
-                  spinner.fail("Upload requires collaborator access");
-                  console.log(
-                    chalk.yellow(
-                      `  Access request submitted for ${pushDatasetId}; the owner must approve it before you can push. Retry once approved.`,
-                    ),
-                  );
-                } else {
-                  spinner.fail("Upload requires write access");
-                  console.log(
-                    chalk.yellow(
-                      `  ${pushDatasetId} is public; ask the owner to invite you ('nemar dataset invite') for write access, or fork and open a PR.`,
-                    ),
-                  );
-                }
-              } catch (retryError) {
-                spinner.fail(`Could not request access: ${errorDetail(retryError)}`);
+            spinner = ora("Requesting collaborator access...").start();
+            try {
+              const accessResult = await requestDatasetAccess(pushDatasetId);
+              if (accessResult.action === "requested") {
+                spinner.fail("Upload requires collaborator access");
+                console.log(
+                  chalk.yellow(
+                    `  Access request submitted for ${pushDatasetId}; the owner must approve it before you can push. Retry once approved.`,
+                  ),
+                );
+              } else {
+                spinner.fail("Upload requires write access");
+                console.log(
+                  chalk.yellow(
+                    `  ${pushDatasetId} is public; ask the owner to invite you ('nemar dataset invite') for write access, or fork and open a PR.`,
+                  ),
+                );
               }
-              credPermissionDenied = true;
-            } else if (credError instanceof StorageLocationError) {
-              // The server answered, and not with a place this dataset is stored: copying with other
-              // credentials to whatever the clone records would be a guess.
-              spinner.fail(`Could not get upload credentials: ${errorDetail(credError)}`);
-              console.log(
-                "  Nothing was copied or pushed. To push the git changes without the data, run 'nemar dataset push --no-s3'.",
+            } catch (retryError) {
+              spinner.fail(`Could not request access: ${errorDetail(retryError)}`);
+            }
+            s3PushFailed = true;
+          } else if (!isTransientRenewError(credError)) {
+            // The server answered, and the answer is no: other credentials do not change it.
+            stop(
+              `NEMAR refused upload credentials for ${pushDatasetId}: ${errorDetail(credError)}`,
+              "",
+            );
+          } else {
+            // The server did not answer about the upload, so the environment's AWS keys may be used, but
+            // only where it says the dataset is stored. Those keys are confined to no prefix, and a clone
+            // can be older than the server's record (ADR 0194).
+            const named = await askObjectsPlace(pushDatasetId);
+            if ("unknown" in named) {
+              stop(
+                `NEMAR did not confirm where ${pushDatasetId} is stored: ${errorDetail(named.unknown)}`,
+                isTransientRenewError(named.unknown) && !isPrepublishNotPrivate(named.unknown)
+                  ? "Try again later."
+                  : "",
               );
-              process.exit(1);
+            } else if (named.storageLocation === "promoting") {
+              stop(
+                `NEMAR is moving ${pushDatasetId} to public storage, and nothing may be added to it meanwhile.`,
+                "Run the push again when its publication is finished.",
+              );
+            } else if (
+              named.storageLocation !== "public" &&
+              named.storageLocation !== "prepublish"
+            ) {
+              stop(
+                `NEMAR did not say whether ${pushDatasetId} takes new data at the moment.`,
+                "Try again later.",
+              );
             } else {
-              spinner.warn(
-                `Could not get upload credentials: ${errorDetail(credError)}. Falling back to environment credentials.`,
+              const problem = await placeProblemAfterFetch(cwd, remoteName, named.place);
+              if (problem) {
+                stop(
+                  `NEMAR did not confirm that ${remoteName} is where this dataset is stored: ${problem}.`,
+                  "",
+                );
+              }
+              const missing = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"].filter(
+                (name) => !process.env[name],
               );
+              if (missing.length > 0) {
+                stop(
+                  `there are no upload credentials from NEMAR, and none in the environment (${missing.join(" and ")} unset).`,
+                  "Try again later.",
+                );
+              }
+              console.log(chalk.yellow("  Falling back to environment credentials."));
+              pushExpected = expectedFromS3Config(named.place);
             }
           }
         }
 
-        if (credPermissionDenied) {
-          s3PushFailed = true;
-        } else {
+        if (!s3PushFailed && !nothingToSend) {
           const s3Creds = pushCreds ? toS3Credentials(pushCreds.credentials) : undefined;
-
-          if (!pushCreds) {
-            const hasAwsId = Boolean(process.env.AWS_ACCESS_KEY_ID);
-            const hasAwsSecret = Boolean(process.env.AWS_SECRET_ACCESS_KEY);
-            if (!hasAwsId || !hasAwsSecret) {
-              console.log(
-                chalk.yellow(
-                  `  No NEMAR credentials and AWS env vars are missing (AWS_ACCESS_KEY_ID=${
-                    hasAwsId ? "set" : "unset"
-                  }, AWS_SECRET_ACCESS_KEY=${hasAwsSecret ? "set" : "unset"}).`,
-                ),
-              );
-            }
-          }
-
           if (pushCreds) {
             pushExpected = expectedFromS3Config(pushCreds.s3, awsCredentialEnv(s3Creds));
+            // Before anything is vouched for, because a dataset that moved since this clone was made
+            // has its new place on origin's git-annex branch, which this takes.
+            const misplaced = await placeProblemAfterFetch(cwd, remoteName, pushCreds.s3);
+            if (misplaced) {
+              console.log(chalk.red(`Error: ${misplaced}`));
+              console.log(
+                chalk.yellow(sizeCheckStopLine("unverifiable", "'nemar dataset push'", false)),
+              );
+              process.exit(1);
+            }
           }
           // Before the first transfer, so a remote NEMAR will not vouch for stops the push
           // here rather than after hours of copying; a no-op on a git-annex without the gate.
@@ -6829,16 +6926,10 @@ Examples:
               spinner.warn(
                 `git-annex reported ${s3Result.filesCopied} file(s) copied to S3 (${remoteName}); object sizes at the remote were NOT checked`,
               );
-              // Say what happened, not a remedy that may not apply: a signed-in user whose
-              // credentials request failed does not need to sign in.
-              const why = !pushDatasetId
-                ? "no NEMAR dataset id could be read from the origin remote"
-                : isAuthenticated()
-                  ? "NEMAR's upload credentials could not be obtained (see above)"
-                  : "this shell has no NEMAR sign-in (run 'nemar auth login')";
+              // Only a signed-in person gets here: the server named this dataset's place above.
               console.log(
                 chalk.yellow(
-                  `  The size check lists the remote only with upload credentials from NEMAR, and this push used AWS credentials from the environment because ${why}. Run 'nemar dataset push' again once that is resolved to have the sizes checked.`,
+                  "  The size check lists the remote only with upload credentials from NEMAR, and this push used AWS credentials from the environment because NEMAR's upload credentials could not be obtained (see above). Run 'nemar dataset push' again once that is resolved to have the sizes checked.",
                 ),
               );
             }

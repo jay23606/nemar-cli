@@ -13,12 +13,13 @@ import type { AccountKind } from "../../../../shared/contract/user.js";
 import type { UploaderPreflight } from "../../../../shared/identifier-screen-report.js";
 import {
   type StorageRoot,
+  isPrepublishRoot,
   objectsWirePrefix,
   storageRootDatasetId,
   storageRootWirePrefix,
 } from "../../../../shared/storage-location.js";
 import { authMiddleware } from "../../middleware/auth";
-import { cliVersionGuard } from "../../middleware/cliVersion";
+import { cliVersionGuard, refuseOldCli } from "../../middleware/cliVersion";
 import { zValidator } from "../../middleware/validator";
 import {
   MAX_BUCKET_POLICY_BYTES,
@@ -27,7 +28,7 @@ import {
 } from "../../services/bucket-policy";
 import { centralCheckDispatchOn } from "../../services/central-check-dispatch";
 import { generateDatasetId, isSandboxDatasetId, isValidDatasetId } from "../../services/datasetId";
-import { isNonProductionEnv, testS3EndpointOverride } from "../../services/environment";
+import { isNonProductionEnv } from "../../services/environment";
 import {
   type GitHubRepo,
   addCollaborator,
@@ -41,8 +42,22 @@ import {
 import { getDatasetsToken } from "../../services/github-auth";
 import type { CollaboratorReconcileResult } from "../../services/github/collaborators";
 import { preflightRecording, takePreflight } from "../../services/identifier-preflight";
+import {
+  PREPUBLISH_MIN_CLI_VERSION,
+  PrepublishNotPrivateError,
+  assertPrepublishPrivate,
+  ensureAnnexMarker,
+  newDepositLocation,
+  prepublishNotPrivateRefusal,
+  refuseUnlessStagedIsPrivate,
+} from "../../services/prepublish";
 import { mirrorReconcileRemovals, resolveRepoCollaborators } from "../../services/repo-spec";
-import { generateDatasetUploadUrls, getBucketPolicy, markDatasetPrivate } from "../../services/s3";
+import {
+  generateDatasetUploadUrls,
+  getBucketPolicy,
+  markDatasetPrivate,
+  s3OptionsFromEnv,
+} from "../../services/s3";
 import {
   alertIfPolicyFull,
   notifyIfPolicyNearCap,
@@ -307,6 +322,30 @@ async function generateUploadUrlsForFiles(
   }
 }
 
+/**
+ * Before any credential or URL for `root` leaves the Worker: the dataset's storage is private, or this
+ * throws. A staged root is private by the policy's one static entry, which is read and tested here and
+ * never written. A public root gets its own carve-out, as before.
+ */
+async function secureDatasetStorage(env: Bindings, root: StorageRoot): Promise<void> {
+  const options = s3OptionsFromEnv(env);
+  if (isPrepublishRoot(root)) {
+    await assertPrepublishPrivate(options);
+    return;
+  }
+  try {
+    const written = await markDatasetPrivate(
+      options,
+      storageRootDatasetId(root),
+      policyWriteContext(env),
+    );
+    await notifyIfPolicyNearCap(env, written);
+  } catch (error) {
+    await alertIfPolicyFull(env, error);
+    throw error;
+  }
+}
+
 /** Stable log tag for a create rollback that left something behind. */
 const ROLLBACK_INCOMPLETE_TAG = "[datasets:rollback-incomplete]";
 
@@ -560,8 +599,13 @@ export function registerUploadRoutes(datasetRoutes: DatasetsRouter): void {
         );
 
         const datasetId = existingIncomplete.dataset_id;
+        // Where the row says, not where the switch says: a dataset stays where it was created.
         const root = storageRootOf(existingIncomplete);
         const githubRepo = existingIncomplete.github_repo;
+        if (isPrepublishRoot(root)) {
+          const tooOld = refuseOldCli(c, PREPUBLISH_MIN_CLI_VERSION);
+          if (tooOld) return tooOld;
+        }
 
         // A resumed create is the same depositor re-affirming: record the
         // attestation they sent now (also backfills rows whose original
@@ -601,24 +645,15 @@ export function registerUploadRoutes(datasetRoutes: DatasetsRouter): void {
           }
         }
 
-        // Ensure the resumed dataset is still carved out of public access before
-        // re-issuing upload URLs (idempotent; covers rows created before this
-        // invariant existed or whose carve-out was lost). Fail closed.
+        // Ensure the resumed dataset is still private before re-issuing upload
+        // URLs (idempotent; covers rows created before this invariant existed or
+        // whose carve-out was lost). Fail closed.
         try {
-          const written = await markDatasetPrivate(
-            {
-              bucket: c.env.S3_BUCKET,
-              region: c.env.AWS_REGION,
-              accessKeyId: c.env.AWS_ACCESS_KEY_ID,
-              secretAccessKey: c.env.AWS_SECRET_ACCESS_KEY,
-              endpointUrl: testS3EndpointOverride(c.env),
-            },
-            datasetId,
-            policyWriteContext(c.env),
-          );
-          await notifyIfPolicyNearCap(c.env, written);
+          await secureDatasetStorage(c.env, root);
         } catch (s3Error) {
-          await alertIfPolicyFull(c.env, s3Error);
+          if (s3Error instanceof PrepublishNotPrivateError) {
+            return c.json(await prepublishNotPrivateRefusal(c.env, datasetId, s3Error), 503);
+          }
           const s3Msg = s3Error instanceof Error ? s3Error.message : String(s3Error);
           console.error(`Failed to mark resumed dataset ${datasetId} private:`, s3Msg);
           return c.json(
@@ -667,8 +702,25 @@ export function registerUploadRoutes(datasetRoutes: DatasetsRouter): void {
         );
       }
 
-      // Bucket-policy headroom BEFORE anything is claimed or created (#2497).
-      // Every new dataset adds a private carve-out to one shared policy
+      // Where the new dataset is stored (ADR 0194), decided once, here.
+      const location = newDepositLocation(c.env);
+      const staged = location === "prepublish";
+      if (staged) {
+        const tooOld = refuseOldCli(c, PREPUBLISH_MIN_CLI_VERSION);
+        if (tooOld) return tooOld;
+        // Before an id is claimed and a repository created, so that a prefix which is not private
+        // costs neither. It is proven again below, when the first URL is about to be issued.
+        try {
+          await assertPrepublishPrivate(s3OptionsFromEnv(c.env));
+        } catch (error) {
+          const refusal = await prepublishNotPrivateRefusal(c.env, null, error);
+          return c.json({ ...refusal, error: `No dataset was created. ${refusal.error}` }, 503);
+        }
+      }
+
+      // Bucket-policy headroom BEFORE anything is claimed or created (#2497). A
+      // staged dataset adds no entry, so a full policy does not refuse it.
+      // Every other new dataset adds a private carve-out to one shared policy
       // document capped by AWS at 20,480 bytes; when it was full, every
       // create claimed an id, created a GitHub repository and only then
       // failed at the carve-out, leaving both behind. Refusing here leaves
@@ -680,16 +732,9 @@ export function registerUploadRoutes(datasetRoutes: DatasetsRouter): void {
       // rolls the create back (below). Storage is never
       // left unsecured on either path; this check only saves the round trip
       // through GitHub when the answer is already known.
-      const createS3Options = {
-        bucket: c.env.S3_BUCKET,
-        region: c.env.AWS_REGION,
-        accessKeyId: c.env.AWS_ACCESS_KEY_ID,
-        secretAccessKey: c.env.AWS_SECRET_ACCESS_KEY,
-        endpointUrl: testS3EndpointOverride(c.env),
-      };
       let currentPolicy: Awaited<ReturnType<typeof getBucketPolicy>> | undefined;
       try {
-        currentPolicy = await getBucketPolicy(createS3Options);
+        if (!staged) currentPolicy = await getBucketPolicy(s3OptionsFromEnv(c.env));
       } catch (policyError) {
         const msg = policyError instanceof Error ? policyError.message : String(policyError);
         console.error(
@@ -772,8 +817,8 @@ export function registerUploadRoutes(datasetRoutes: DatasetsRouter): void {
           const claimed = await db
             .prepare(
               `INSERT INTO datasets (dataset_id, name, description, owner_user_id, github_repo, is_sandbox, visibility,
-                subject_count, file_size, attestation)
-             VALUES (?, ?, ?, ?, '', ?, 'private', ?, ?, ?)
+                subject_count, file_size, attestation, storage_location)
+             VALUES (?, ?, ?, ?, '', ?, 'private', ?, ?, ?, ?)
              RETURNING dataset_id, storage_location`,
             )
             .bind(
@@ -785,6 +830,7 @@ export function registerUploadRoutes(datasetRoutes: DatasetsRouter): void {
               seed.subjects,
               seed.bytes,
               attestationColumn,
+              location,
             )
             .first<StorageLocationRow>();
           if (!claimed) throw new Error("the claim returned no row");
@@ -887,24 +933,27 @@ export function registerUploadRoutes(datasetRoutes: DatasetsRouter): void {
 
       // NOTE: Branch protection is applied in the finalize endpoint after initial upload
 
-      // Carve the new dataset out of public access BEFORE issuing any upload
-      // URL. The bucket is public-by-default; objects are anonymously readable
-      // unless their prefix is listed private in the bucket policy. We must add
-      // that carve-out before the client can upload anything, so fail closed
-      // here rather than hand out upload URLs for an un-secured prefix.
+      // Make sure the new dataset is not publicly readable BEFORE issuing any
+      // upload URL. The bucket is public-by-default; objects are anonymously
+      // readable unless their prefix is listed private in the bucket policy. A
+      // staged dataset is covered by the static entry, which is proven here; any
+      // other gets a carve-out of its own. Either way, fail closed here rather
+      // than hand out upload URLs for an un-secured prefix.
       //
       // On failure, roll the create back (#2497): delete the repository, the
       // S3 permission and the claimed row, so a refused create leaves no
       // orphan. No upload URL is ever issued on this path.
       try {
-        await notifyIfPolicyNearCap(
-          c.env,
-          await markDatasetPrivate(createS3Options, datasetId, policyWriteContext(c.env)),
-        );
+        await secureDatasetStorage(c.env, root);
       } catch (s3Error) {
-        await alertIfPolicyFull(c.env, s3Error);
         const s3Msg = s3Error instanceof Error ? s3Error.message : String(s3Error);
-        console.error(`Failed to mark new dataset ${datasetId} private:`, s3Msg);
+        const notPrivate =
+          s3Error instanceof PrepublishNotPrivateError
+            ? await prepublishNotPrivateRefusal(c.env, datasetId, s3Error)
+            : null;
+        if (!notPrivate) {
+          console.error(`Failed to mark new dataset ${datasetId} private: ${s3Msg}`);
+        }
         const leftovers = await rollBackNewDataset(
           c.env,
           datasetId,
@@ -915,11 +964,12 @@ export function registerUploadRoutes(datasetRoutes: DatasetsRouter): void {
         return c.json(
           {
             error: "Failed to secure dataset storage",
+            ...notPrivate,
             dataset_id: datasetId,
             rolled_back: leftovers.length === 0,
             note:
               leftovers.length === 0
-                ? "The dataset's S3 storage could not be marked private, so the dataset was not created and nothing was uploaded. Retry `nemar dataset upload`; an administrator should check the bucket policy if this persists."
+                ? `The dataset's S3 storage could not be marked private, so the dataset was not created and nothing was uploaded.${notPrivate ? "" : " Retry `nemar dataset upload`; an administrator should check the bucket policy if this persists."}`
                 : `The dataset's S3 storage could not be marked private, so nothing was uploaded, and the rollback could not remove: ${leftovers.join(", ")}. Administrators have been notified.`,
           },
           500,
@@ -1147,6 +1197,10 @@ export function registerUploadRoutes(datasetRoutes: DatasetsRouter): void {
         }
       }
 
+      const root = storageRootOf(dataset);
+      const notPrivate = await refuseUnlessStagedIsPrivate(c.env, root);
+      if (notPrivate) return c.json(notPrivate, 503);
+
       // Generate presigned URLs using backend credentials
       let uploadUrls: Record<string, string>;
       try {
@@ -1157,7 +1211,7 @@ export function registerUploadRoutes(datasetRoutes: DatasetsRouter): void {
             accessKeyId: c.env.AWS_ACCESS_KEY_ID,
             secretAccessKey: c.env.AWS_SECRET_ACCESS_KEY,
           },
-          storageRootOf(dataset),
+          root,
           files,
         );
       } catch (error) {
@@ -1240,13 +1294,26 @@ export function registerUploadRoutes(datasetRoutes: DatasetsRouter): void {
         }
       }
 
+      const root = storageRootOf(dataset);
+      if (isPrepublishRoot(root)) {
+        const tooOld = refuseOldCli(c, PREPUBLISH_MIN_CLI_VERSION);
+        if (tooOld) return tooOld;
+        const notPrivate = await refuseUnlessStagedIsPrivate(c.env, root);
+        if (notPrivate) return c.json(notPrivate, 503);
+        try {
+          await ensureAnnexMarker(s3OptionsFromEnv(c.env), root);
+        } catch (error) {
+          console.error(`Failed to prepare the git-annex marker of ${datasetId}:`, error);
+          return c.json({ error: "Failed to generate upload credentials" }, 502);
+        }
+      }
+
       // Update last_activity_at to prevent staleness cleanup
       await db
         .prepare("UPDATE datasets SET last_activity_at = datetime('now') WHERE dataset_id = ?")
         .bind(datasetId)
         .run();
 
-      const root = storageRootOf(dataset);
       const policy = generateUploadPolicy(c.env.S3_BUCKET, root);
 
       // Sanitize federation token name ([\w+=,.@-]{2,32})
@@ -1326,8 +1393,26 @@ export function registerUploadRoutes(datasetRoutes: DatasetsRouter): void {
         return c.json({ error: "Dataset not found" }, 404);
       }
 
+      const root = storageRootOf(dataset);
+      // Where the objects are, and whether they may be added to: `promoting` is a no. A push with keys
+      // NEMAR did not issue is held to this answer (`nemar dataset push`).
+      const place = {
+        storage_location: dataset.storage_location,
+        s3: {
+          bucket: c.env.S3_BUCKET,
+          region: c.env.AWS_REGION,
+          prefix: objectsWirePrefix(root),
+        },
+      };
       if (dataset.visibility === "public") {
-        return c.json({ error: "Public datasets do not require download credentials" }, 400);
+        return c.json(
+          {
+            error: "Public datasets do not require download credentials",
+            code: "dataset_public",
+            ...place,
+          },
+          400,
+        );
       }
 
       // Owner or admin can always download; otherwise check collaborator status
@@ -1342,7 +1427,8 @@ export function registerUploadRoutes(datasetRoutes: DatasetsRouter): void {
         }
       }
 
-      const root = storageRootOf(dataset);
+      const notPrivate = await refuseUnlessStagedIsPrivate(c.env, root);
+      if (notPrivate) return c.json(notPrivate, 503);
       const policy = generateDownloadPolicy(c.env.S3_BUCKET, root);
 
       const tokenName = `dl-${datasetId}`.replace(/[^\w=,.@-]/g, "").slice(0, 32);
@@ -1371,11 +1457,7 @@ export function registerUploadRoutes(datasetRoutes: DatasetsRouter): void {
             session_token: token.sessionToken,
             expiration: token.expiration,
           },
-          s3: {
-            bucket: c.env.S3_BUCKET,
-            region: c.env.AWS_REGION,
-            prefix: objectsWirePrefix(root),
-          },
+          ...place,
         });
       } catch (error) {
         console.error("Failed to generate download credentials:", error);
