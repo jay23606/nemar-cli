@@ -51,6 +51,7 @@ import {
   isPolicyNearCap,
   listDerivativeCarveOuts,
   listPrivateDatasets,
+  planEntryDrop,
   planVisibilityTransition,
   policyByteSize,
   preflightPublicPolicySize,
@@ -60,6 +61,12 @@ import {
 import { type FloorStoreSize, floorStoreSizes } from "./compute-floor-memory.js";
 import { isValidDatasetId } from "./datasetId.js";
 import { testS3EndpointOverride } from "./environment.js";
+import {
+  ENTRY_MUST_STAY_SQL,
+  EntryMustStayError,
+  NEEDS_OWN_ENTRY_SQL,
+  entriesThatMustStay,
+} from "./public-root-entry.js";
 
 export interface PresignedUrlOptions {
   bucket: string;
@@ -2181,6 +2188,8 @@ async function putBucketPolicy(
  * bring back the growth per private dataset that prefix ends (ADR 0194). A new deposit's tier is
  * `unknown`, so without this every one of them would add an entry at the next write. `publishing`
  * names one that is about to be promoted, whose entry has to be priced before its row says so.
+ * One that moved there and still has old files at `<id>/` needs none here either: the entry of its whole
+ * root is kept until they are gone (`public-root-entry.ts`), and covers its derivatives.
  */
 export async function listDerivativeCarveOutCandidates(
   db: D1Database,
@@ -2262,6 +2271,10 @@ async function transitionDatasetVisibility(
     throw new Error(`Invalid dataset ID for bucket policy: "${datasetId}"`);
   }
   const { bucket } = options;
+  // Whoever asks: while a move of its files is not over, private ones can be at `<id>/` (#3323).
+  if (!makePrivate && (await entriesThatMustStay(ctx.env.DB, [datasetId])).length > 0) {
+    throw new EntryMustStayError([datasetId]);
+  }
   const derivativeIds = await listDerivativeCarveOutCandidates(ctx.env.DB);
   const keepsDerivativesPrivate = derivativeIds.includes(datasetId);
 
@@ -2411,13 +2424,15 @@ export class NoBucketPolicyError extends Error {
 
 /**
  * Private datasets at `<id>/` that `policy`, just written, leaves public by mistake: those of `dropped`
- * (entries the write held and the read-back does not), and those created in the last 15 minutes. S3
+ * (entries the write held and the read-back does not), those created in the last 15 minutes, and those whose
+ * files are being moved to `prepublish/` or back, whatever their row says by now (#3323). S3
  * cannot refuse a policy write made from a stale read, so a rewrite can put back a policy without the
  * entry a create wrote a moment before, and nothing in S3 shows it. The row does: it is claimed well
  * before its entry is written. A dataset being published is left out, because its entry is taken out
  * before its row changes, or it was promoted and never had one (ADR 0194). `s3_promote` among a
  * request's steps without `s3_public_read` always means a promotion: a dataset that was at its public
- * root all along records the two together (`stepS3PublicRead`).
+ * root all along records the two together (`stepS3PublicRead`). None of that applies to one whose entry
+ * must stay ({@link ENTRY_MUST_STAY_SQL}): it cannot be published before its move is over.
  */
 async function privateDatasetsLeftPublic(
   db: D1Database,
@@ -2428,14 +2443,16 @@ async function privateDatasetsLeftPublic(
   const { results } = await db
     .prepare(
       `SELECT d.dataset_id FROM datasets d
-        WHERE d.visibility = 'private' AND d.storage_location = 'public' AND d.status = 'active'
-          AND (d.created_at > datetime('now', '-15 minutes')
-               OR d.dataset_id IN (SELECT value FROM json_each(?)))
-          AND NOT EXISTS (
-            SELECT 1 FROM publication_requests pr
-             WHERE pr.dataset_id = d.dataset_id AND pr.status <> 'published'
-               AND (pr.status = 'approving' OR pr.steps_completed LIKE '%"s3_public_read"%'
-                    OR pr.steps_completed LIKE '%"s3_promote"%'))`,
+        WHERE ${NEEDS_OWN_ENTRY_SQL}
+          AND (${ENTRY_MUST_STAY_SQL}
+               OR (d.status = 'active'
+                   AND (d.created_at > datetime('now', '-15 minutes')
+                        OR d.dataset_id IN (SELECT value FROM json_each(?)))
+                   AND NOT EXISTS (
+                     SELECT 1 FROM publication_requests pr
+                      WHERE pr.dataset_id = d.dataset_id AND pr.status <> 'published'
+                        AND (pr.status = 'approving' OR pr.steps_completed LIKE '%"s3_public_read"%'
+                             OR pr.steps_completed LIKE '%"s3_promote"%'))))`,
     )
     .bind(JSON.stringify(dropped))
     .all<{ dataset_id: string }>();
@@ -2445,9 +2462,10 @@ async function privateDatasetsLeftPublic(
 }
 
 /**
- * Take out the entry of each `restored` dataset whose row says public by now. A publication without an
- * open request (an administrator's direct publish, a withdrawn dataset put back) takes its entry out a
- * moment before its row changes, which looks like an entry that was lost, so it was put back.
+ * Take out the entry of each `restored` dataset whose row says public by now, or whose move to `prepublish/`
+ * ended meanwhile. A publication without an open request (an administrator's direct publish, a withdrawn
+ * dataset put back) takes its entry out a moment before its row changes, and the end of a move a moment before
+ * it is recorded, which looks like an entry that was lost, so it was put back.
  * Returns the size of the last policy written, or null when none was.
  */
 async function releasePublishedMeanwhile(
@@ -2457,9 +2475,11 @@ async function releasePublishedMeanwhile(
 ): Promise<number | null> {
   if (restored.size === 0) return null;
   const { results } = await ctx.env.DB.prepare(
-    `SELECT dataset_id FROM datasets
-      WHERE visibility = 'public' AND storage_location = 'public' AND status = 'active'
-        AND dataset_id IN (SELECT value FROM json_each(?))`,
+    `SELECT d.dataset_id FROM datasets d
+      WHERE d.status = 'active' AND NOT ${NEEDS_OWN_ENTRY_SQL}
+        AND ((d.visibility = 'public' AND d.storage_location = 'public')
+             OR d.storage_location = 'prepublish')
+        AND d.dataset_id IN (SELECT value FROM json_each(?))`,
   )
     .bind(JSON.stringify([...restored]))
     .all<{ dataset_id: string }>();
@@ -2468,6 +2488,220 @@ async function releasePublishedMeanwhile(
     written = (await transitionDatasetVisibility(options, dataset_id, false, ctx)) ?? written;
   }
   return written;
+}
+
+/**
+ * A policy write stopped after it had left other private datasets without their entries, or before anybody could
+ * see whether it had. `cause` is why it stopped.
+ */
+export class EntriesAtRiskError extends Error {
+  constructor(message: string, cause: unknown) {
+    super(message, { cause });
+    this.name = "EntriesAtRiskError";
+  }
+}
+
+/** What a policy write, tried a few times, knows of the private datasets it has nothing to do with. */
+class OthersEntries {
+  /** The last read-back lacked the entries of these. */
+  lost: string[] = [];
+  /**
+   * The private datasets of a policy that was sent, until it was read back and the database was asked. A write
+   * without an answer is among them: S3 may have made it all the same.
+   */
+  unverified: string[] | null = null;
+  /** Their entries were in a policy that was sent because an attempt before had lost them. */
+  readonly restored = new Set<string>();
+}
+
+/**
+ * Before a policy write ends with `why`: see which private datasets lack their entry, put each back, tell the
+ * administrators, and return the error to end with, which names them. Nothing else would: the next call begins
+ * without that knowledge. Returns `why` itself when none lacks it. Entries of `dropping` go on purpose, and are put
+ * back only when the database says that they must stay.
+ *
+ * When the policy or the database gives no answer here either, only the ones that were seen to be lost are tried,
+ * and the administrators are told that nobody knows of the others.
+ */
+async function withEntriesPutBack(
+  options: PresignedUrlOptions,
+  ctx: PolicyWriteContext,
+  others: OthersEntries,
+  why: unknown,
+  dropping: readonly string[] = [],
+): Promise<unknown> {
+  if (others.lost.length === 0 && others.unverified === null) return why;
+  let lost = others.lost;
+  let unverified = false;
+  try {
+    const live = await getBucketPolicy(options);
+    // Without a policy nothing is public, and an entry would be written into a new one that makes the bucket so.
+    if (live === null) return why;
+    const asked = [...others.lost, ...(others.unverified ?? [])];
+    const now = await privateDatasetsLeftPublic(ctx.env.DB, live, options.bucket, asked);
+    const stay = dropping.length === 0 ? [] : await entriesThatMustStay(ctx.env.DB, dropping);
+    lost = now.filter((id) => !dropping.includes(id) || stay.includes(id));
+  } catch (err) {
+    unverified = others.unverified !== null;
+    console.error("[s3] Could not see which bucket-policy entries are missing:", err);
+  }
+  if (lost.length === 0 && !unverified) return why;
+  const restored: string[] = [];
+  const open: string[] = [];
+  for (const id of lost) {
+    try {
+      await transitionDatasetVisibility(options, id, true, ctx);
+      restored.push(id);
+    } catch (err) {
+      open.push(id);
+      console.error(`[s3] Could not put back the bucket-policy entry of ${id}:`, err);
+    }
+  }
+  const said = [
+    ...(open.length === 0
+      ? []
+      : [`PRIVATE DATASETS WITHOUT THEIR ENTRY, which could not be put back: ${open.join(", ")}`]),
+    ...(restored.length === 0
+      ? []
+      : [`entries of other private datasets were lost and put back: ${restored.join(", ")}`]),
+    ...(unverified
+      ? [
+          "the bucket policy could not be read back after a write, so it is NOT KNOWN whether every private dataset has its entry",
+        ]
+      : []),
+  ].join("; ");
+  console.error(`[s3] ${said}`);
+  try {
+    await releasePublishedMeanwhile(options, ctx, new Set([...others.restored, ...restored]));
+  } catch (err) {
+    console.error("[s3] Could not see whether one of them was published meanwhile:", err);
+  }
+  try {
+    await ctx.onEntriesLost({ restored, open, unverified });
+  } catch (err) {
+    console.error("[s3] Could not tell the admins:", err);
+  }
+  const message = `${said}. ${why instanceof Error ? why.message : String(why)}`;
+  // A full policy is answered in its own way by every caller, so it stays that error.
+  return why instanceof BucketPolicyFullError
+    ? new BucketPolicyFullError(message, why.bytes, why.source)
+    : new EntriesAtRiskError(message, why);
+}
+
+/** What {@link dropMovedEntries} did, or would do. */
+export interface MovedEntriesDrop {
+  /** `grows`: nothing was written, because the policy would be larger without them and that was not allowed. */
+  outcome: "dropped" | "absent" | "grows" | "planned";
+  bytesBefore: number;
+  bytesAfter: number;
+}
+
+/**
+ * Take the entries of private datasets that moved to `prepublish/` out of the policy, in ONE write, and read it
+ * back (#3323). It refuses while the database says that one of them must stay ({@link EntryMustStayError}), asks
+ * `beforeWrite` right before each write, which throws unless each old place is still empty, and throws
+ * {@link BucketPolicyFullError} when the result passes the cap. `mayGrow` is for a whole decade: see
+ * {@link planEntryDrop}. The read-back must leave no other private dataset public, and is retried like a rewrite's;
+ * when it ends otherwise, however that is, entries it lost are put back first ({@link withEntriesPutBack}).
+ */
+export async function dropMovedEntries(
+  options: PresignedUrlOptions,
+  ctx: PolicyWriteContext,
+  datasetIds: readonly string[],
+  opts: MovedEntriesOptions,
+): Promise<MovedEntriesDrop> {
+  const others = new OthersEntries();
+  let result: MovedEntriesDrop;
+  try {
+    result = await tryToDropEntries(options, ctx, datasetIds, opts, others);
+  } catch (err) {
+    throw await withEntriesPutBack(options, ctx, others, err, datasetIds);
+  }
+  if (result.outcome === "grows" && others.lost.length > 0) {
+    const why = new Error(
+      "The policy would be larger without the others, so nothing more was written",
+    );
+    const ended = await withEntriesPutBack(options, ctx, others, why, datasetIds);
+    if (ended !== why) throw ended;
+  }
+  return result;
+}
+
+interface MovedEntriesOptions {
+  mayGrow: boolean;
+  dryRun: boolean;
+  beforeWrite: () => Promise<void>;
+}
+
+async function tryToDropEntries(
+  options: PresignedUrlOptions,
+  ctx: PolicyWriteContext,
+  datasetIds: readonly string[],
+  opts: MovedEntriesOptions,
+  others: OthersEntries,
+): Promise<MovedEntriesDrop> {
+  const { bucket } = options;
+  const MAX_ATTEMPTS = 3;
+  let written: number | null = null;
+  let bytesBefore = 0;
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    const stay = await entriesThatMustStay(ctx.env.DB, datasetIds);
+    if (stay.length > 0) throw new EntryMustStayError(stay);
+    const derivativeIds = await listDerivativeCarveOutCandidates(ctx.env.DB);
+    const live = await getBucketPolicy(options);
+    // Without a policy nothing is public, and writing one would make the bucket so.
+    if (live === null) throw new NoBucketPolicyError(bucket);
+    const toRestore = others.lost.filter((id) => !isDatasetPrivate(live, bucket, id));
+    const current = toRestore.reduce<BucketPolicy>(
+      (policy, id) => addPrivateDataset(policy, bucket, id),
+      live,
+    );
+    const plan = planEntryDrop(current, bucket, datasetIds, derivativeIds);
+    if (attempt === 1) bytesBefore = policyByteSize(live);
+    if (plan.dropped.length === 0 && toRestore.length === 0) {
+      const outcome = written === null ? "absent" : "dropped";
+      const released = await releasePublishedMeanwhile(options, ctx, others.restored);
+      return { outcome, bytesBefore, bytesAfter: released ?? policyByteSize(live) };
+    }
+    if (plan.bytes > plan.bytesWithThem && !opts.mayGrow) {
+      return { outcome: "grows", bytesBefore, bytesAfter: plan.bytes };
+    }
+    if (plan.bytes > MAX_BUCKET_POLICY_BYTES) {
+      throw new BucketPolicyFullError(
+        `Bucket policy full: without the entries of ${plan.dropped.join(", ")} it would be ${plan.bytes} of ${MAX_BUCKET_POLICY_BYTES} bytes, because the wildcard they are part of is spelled out; free space in the bucket policy first (ADR 0145)`,
+        plan.bytes,
+      );
+    }
+    if (opts.dryRun) return { outcome: "planned", bytesBefore, bytesAfter: plan.bytes };
+    await opts.beforeWrite();
+    others.unverified = listPrivateDatasets(plan.next, bucket);
+    for (const id of toRestore) others.restored.add(id);
+    written = await putBucketPolicy(options, plan.next);
+    if (areDerivativesClosed(plan.next, bucket)) {
+      const exact = exactBytesOf(plan.next, bucket, derivativeIds);
+      await reportDerivativesClosed(ctx, bucket, written, exact);
+    }
+
+    const verify = await getBucketPolicy(options);
+    const gone = plan.dropped.every((id) => !isDatasetPrivate(verify, bucket, id));
+    const held = new Set(listPrivateDatasets(verify, bucket));
+    const lost = listPrivateDatasets(plan.next, bucket).filter((id) => !held.has(id));
+    // The ones that go are not among them: until the end is recorded, the database asks for their entries.
+    others.lost = (await privateDatasetsLeftPublic(ctx.env.DB, verify, bucket, lost)).filter(
+      (id) => !datasetIds.includes(id),
+    );
+    others.unverified = null;
+    if (gone && others.lost.length === 0) {
+      const released = await releasePublishedMeanwhile(options, ctx, others.restored);
+      return { outcome: "dropped", bytesBefore, bytesAfter: released ?? written };
+    }
+    console.warn(
+      `[s3] Bucket-policy write without the entries of moved datasets did not persist (attempt ${attempt}/${MAX_ATTEMPTS}); likely a concurrent update, retrying`,
+    );
+  }
+  throw new Error(
+    `The bucket policy could not be read back as it was written after ${MAX_ATTEMPTS} attempts; concurrent bucket-policy update suspected`,
+  );
 }
 
 /** What a rewrite of the derivative entries would change, or changed. */
@@ -2509,25 +2743,38 @@ export interface DerivativeCarveOutRewrite {
  * write is read back and retried on a lost update, like the transitions; the read-back also has to
  * hold exactly the private datasets the policy held just before the write, and no private dataset may
  * be left public ({@link privateDatasetsLeftPublic}); the next attempt puts such an entry back, and
- * takes it out again if the dataset was published meanwhile ({@link releasePublishedMeanwhile}).
+ * takes it out again if the dataset was published meanwhile ({@link releasePublishedMeanwhile}). When it ends
+ * otherwise, entries it lost are put back first ({@link withEntriesPutBack}).
  */
 export async function rewriteDerivativeCarveOuts(
   options: PresignedUrlOptions,
   ctx: PolicyWriteContext,
   opts: { dryRun?: boolean } = {},
 ): Promise<DerivativeCarveOutRewrite> {
+  const others = new OthersEntries();
+  try {
+    return await tryToRewriteCarveOuts(options, ctx, opts, others);
+  } catch (err) {
+    throw await withEntriesPutBack(options, ctx, others, err);
+  }
+}
+
+async function tryToRewriteCarveOuts(
+  options: PresignedUrlOptions,
+  ctx: PolicyWriteContext,
+  opts: { dryRun?: boolean },
+  others: OthersEntries,
+): Promise<DerivativeCarveOutRewrite> {
   const { bucket } = options;
   const derivativeIds = await listDerivativeCarveOutCandidates(ctx.env.DB);
   const MAX_ATTEMPTS = 3;
   let first: DerivativeCarveOutRewrite | null = null;
-  let leftPublic: string[] = [];
-  const restored = new Set<string>();
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     const current = await getBucketPolicy(options);
     // Never create a bucket policy from nothing: with no policy the bucket is
     // not public at all, and a written statement would make it public.
     if (current === null) throw new NoBucketPolicyError(bucket);
-    const toRestore = leftPublic.filter((id) => !isDatasetPrivate(current, bucket, id));
+    const toRestore = others.lost.filter((id) => !isDatasetPrivate(current, bucket, id));
     const next = withDerivativeCarveOuts(
       toRestore.reduce<BucketPolicy>((p, id) => addPrivateDataset(p, bucket, id), current),
       bucket,
@@ -2556,7 +2803,7 @@ export async function rewriteDerivativeCarveOuts(
     if (opts.dryRun || isCurrent) {
       // On a later attempt another writer left the policy as it should be; this rewrite did write.
       if (!first) return plan;
-      const released = await releasePublishedMeanwhile(options, ctx, restored);
+      const released = await releasePublishedMeanwhile(options, ctx, others.restored);
       return { ...first, bytesAfter: released ?? plan.bytesBefore };
     }
     if (!plan.fits) {
@@ -2566,8 +2813,10 @@ export async function rewriteDerivativeCarveOuts(
         "derivatives",
       );
     }
+    const wrote = listPrivateDatasets(next, bucket);
+    others.unverified = wrote;
+    for (const id of toRestore) others.restored.add(id);
     const written = await putBucketPolicy(options, next);
-    for (const id of toRestore) restored.add(id);
     first ??= { ...plan, bytesAfter: written, written: true };
     if (plan.closed) {
       await reportDerivativesClosed(
@@ -2586,26 +2835,25 @@ export async function rewriteDerivativeCarveOuts(
       withDerivativeCarveOuts(verify, bucket, derivativeIds),
       bucket,
     );
-    const wrote = listPrivateDatasets(next, bucket);
     const holds = listPrivateDatasets(verify, bucket);
     const held = new Set(holds);
     const dropped = wrote.filter((id) => !held.has(id));
-    leftPublic = await privateDatasetsLeftPublic(ctx.env.DB, verify, bucket, dropped);
+    others.lost = await privateDatasetsLeftPublic(ctx.env.DB, verify, bucket, dropped);
+    others.unverified = null;
     if (
       derivativeStateKey(verify, bucket) === wanted &&
       excludesPrepublish(verify, bucket) &&
       dropped.length === 0 &&
       holds.length === wrote.length &&
-      leftPublic.length === 0
+      others.lost.length === 0
     ) {
-      const released = await releasePublishedMeanwhile(options, ctx, restored);
+      const released = await releasePublishedMeanwhile(options, ctx, others.restored);
       return { ...first, bytesAfter: released ?? written };
     }
     console.warn(
       `[s3] Bucket-policy derivative rewrite did not persist (attempt ${attempt}/${MAX_ATTEMPTS}); likely a concurrent update, retrying`,
     );
   }
-  await releasePublishedMeanwhile(options, ctx, restored);
   throw new Error(
     `Failed to rewrite the bucket policy's derivative carve-outs after ${MAX_ATTEMPTS} attempts; concurrent bucket-policy update suspected`,
   );

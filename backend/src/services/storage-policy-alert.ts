@@ -1,7 +1,7 @@
 /**
  * Admin alerts about the shared S3 bucket policy (#2497, ADR 0145).
  *
- * Thirteen conditions, each logged with a stable tag every time and mailed to
+ * Sixteen conditions, each logged with a stable tag every time and mailed to
  * the admins at most once a day:
  *
  *  - `near_cap`: a policy write left it above 80% of AWS's 20,480-byte cap,
@@ -32,7 +32,14 @@
  *    counterpart does not answer for them (keyed per dataset), sent once for the same files as well;
  *  - `staged_copy_moved_back`: that job found the staged place on a dataset's git-annex branch again, and
  *    recorded the public one (keyed per dataset);
- *  - `staged_copy_failed`: it could not go through a dataset's staged copy (keyed per dataset).
+ *  - `staged_copy_failed`: it could not go through a dataset's staged copy (keyed per dataset);
+ *  - `old_storage_open`: private files of a dataset that moves, or moved, to `prepublish/` were at its public
+ *    root without a policy entry, and whether the entry could be put back (keyed per dataset and outcome);
+ *  - `entries_lost`: a write of the policy met another writer's, stopped, and left private datasets without
+ *    their entries, and which could be put back; or it could not be read back, so that nobody knows whether it
+ *    did (keyed by the datasets and the outcome);
+ *  - `old_place_recorded`: the git-annex branch of a dataset that moved to `prepublish/` names its old place
+ *    again (keyed per dataset). Nothing repairs it but the administrator's command.
  *
  * Each condition has its own daily key, so one never silences another.
  *
@@ -102,7 +109,10 @@ export type StoragePolicyAlert =
       }>;
     }
   | { condition: "staged_copy_moved_back"; datasetId: string }
-  | { condition: "staged_copy_failed"; datasetId: string; reason: string };
+  | { condition: "staged_copy_failed"; datasetId: string; reason: string }
+  | { condition: "old_storage_open"; datasetId: string; reason: string; restored: boolean }
+  | { condition: "entries_lost"; restored: string[]; open: string[]; unverified: boolean }
+  | { condition: "old_place_recorded"; datasetId: string };
 
 /** The conditions that are about one dataset, each mailed for each. */
 const PER_DATASET: ReadonlySet<StoragePolicyAlert["condition"]> = new Set([
@@ -112,6 +122,8 @@ const PER_DATASET: ReadonlySet<StoragePolicyAlert["condition"]> = new Set([
   "staged_copy_kept",
   "staged_copy_moved_back",
   "staged_copy_failed",
+  "old_storage_open",
+  "old_place_recorded",
 ]);
 
 /** Why a staged file stays, as the mail says it. */
@@ -126,6 +138,15 @@ const KEPT_WORDS = {
 } as const;
 
 function alertKey(alert: StoragePolicyAlert): string {
+  // An entry that could not be put back must be heard of, also on a day when one was.
+  if (alert.condition === "old_storage_open" && !alert.restored) {
+    return `${alert.condition}:open:${alert.datasetId}`;
+  }
+  if (alert.condition === "entries_lost") {
+    const outcome =
+      alert.open.length > 0 ? `open:${alert.open.join(",")}` : alert.restored.join(",");
+    return `${alert.condition}:${alert.unverified ? "unverified:" : ""}${outcome}`;
+  }
   if (PER_DATASET.has(alert.condition) && "datasetId" in alert) {
     return `${alert.condition}:${alert.datasetId}`;
   }
@@ -195,7 +216,7 @@ function describe(alert: StoragePolicyAlert): {
         lines: [
           `The rewrite failed: ${alert.reason}.`,
           "The tier is stored; the policy keeps its previous derivative entries until the next policy write. Run nemar admin storage policy rewrite once the cause is fixed.",
-          "This alert is sent at most once a day: license-tier changes of other datasets may also have failed since then without a mail (search the logs for `[bucket-policy:derivatives]`). `nemar admin storage policy rewrite` rebuilds every dataset's entries from D1, so one run corrects them all.",
+          "This alert is sent at most once a day: license-tier changes of other datasets may also have failed since then without a mail (search the logs for `[bucket-policy:derivatives]`). `nemar admin storage policy rewrite` rebuilds every dataset's derivative entries from D1, so one run corrects them all. It does not rebuild the entry of a private dataset itself; when one was lost, a mail of its own names it.",
         ],
       };
     case "prepublish_exposed":
@@ -283,6 +304,61 @@ function describe(alert: StoragePolicyAlert): {
         lines: [
           `What stopped it: ${alert.reason}.`,
           "Every file deleted before that had a public file that answers for it. The job tries again tomorrow.",
+        ],
+      };
+    case "old_storage_open":
+      return {
+        subject: alert.restored
+          ? `[NEMAR] ALERT: the old storage of ${alert.datasetId} was open for a time`
+          : `[NEMAR] ALERT: files of the unpublished dataset ${alert.datasetId} may be readable by anyone`,
+        headline: alert.restored
+          ? `The policy entry of ${alert.datasetId} was missing, and was put back`
+          : `The policy entry of ${alert.datasetId} is missing, and could not be put back`,
+        lines: [
+          `What was found: ${alert.reason}. The dataset is not published and moves, or moved, to prepublish/.`,
+          alert.restored
+            ? "Its public place is private again. Whatever was stored there may have been readable by a stranger who knew its name, since the entry went."
+            : "Until the entry is written, whatever is stored at its public place can be read by a stranger who knows its name. Free space in the bucket policy if it is full, then run the command below.",
+          `Go on with: nemar admin storage migrate ${alert.datasetId} --apply --confirm ${alert.datasetId}. It puts the entry back if it is missing, copies what arrived, and deletes nothing it has not compared. Section 16 of .context/sts-policy-canary-runbook.md.`,
+        ],
+      };
+    case "entries_lost":
+      return {
+        subject:
+          alert.open.length > 0
+            ? "[NEMAR] ALERT: private datasets may be readable by anyone"
+            : alert.unverified
+              ? "[NEMAR] ALERT: a write of the bucket policy could not be verified"
+              : "[NEMAR] ALERT: private datasets lost their bucket-policy entries for a time",
+        headline:
+          alert.open.length + alert.restored.length > 0
+            ? "Two writes of the bucket policy met, and entries of private datasets were lost"
+            : "The bucket policy was written, and could not be read back",
+        lines: [
+          ...(alert.unverified
+            ? [
+                'It is not known whether every private dataset has its entry still. Compare the live policy with the private datasets now: nemar admin storage migrate --remaining names each one that should have its own and has none, and section 16 of .context/sts-policy-canary-runbook.md, "A private dataset without its entry", says how to add one by hand.',
+              ]
+            : []),
+          ...(alert.open.length === 0
+            ? []
+            : [
+                `Their entries could NOT be put back, so their files can be read by a stranger who knows their names: ${alert.open.join(", ")}. Section 16 of .context/sts-policy-canary-runbook.md, "A private dataset without its entry", says how to add one by hand. Do it now.`,
+              ]),
+          ...(alert.restored.length === 0
+            ? []
+            : [
+                `Their entries were put back: ${alert.restored.join(", ")}. Their files could be read for some seconds.`,
+              ]),
+        ],
+      };
+    case "old_place_recorded":
+      return {
+        subject: `[NEMAR] The git-annex branch of ${alert.datasetId} names its old storage again`,
+        headline: `A push sent clones of ${alert.datasetId} back to the place its files were moved from`,
+        lines: [
+          "A clone from before the move, with an older CLI or with git-annex by hand, had written the old place to the dataset's git-annex branch. Nothing is stored there any more, so a new clone finds no files. Nothing is lost, and nothing was changed.",
+          `Record the right place with: nemar admin storage migrate ${alert.datasetId} --apply --confirm ${alert.datasetId}. If it comes again, somebody still pushes from such a clone: they have to update the CLI and run nemar dataset get in it once.`,
         ],
       };
     case "rollback_incomplete":
@@ -428,6 +504,9 @@ export function policyWriteContext(env: Bindings): PolicyWriteContext {
         exactBytes,
         capBytes: MAX_BUCKET_POLICY_BYTES,
       });
+    },
+    onEntriesLost: async (lost) => {
+      await notifyStoragePolicyAlert(env, { condition: "entries_lost", ...lost });
     },
   };
 }

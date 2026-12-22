@@ -42,6 +42,16 @@ No agent runs either on staging, production or Amazon.
 
 ## 5b: moving a private dataset to `prepublish/`
 
+Built as planned but for the points listed here; ADR 0194 has what was settled.
+
+- The write flag is `--apply` (ADR 0135), with `--confirm <id>`; the plan below says `--execute`.
+- The entry waits for seven hours after step 6, not only for step 9, because a job outside the Worker may write for six.
+- A rollback after step 6 is always a copy back, also before the first delete, with a location of its own, `returning`: files may have been added under `prepublish/` since.
+- The one-time policy script has no access to D1; it keeps every entry the live policy has instead.
+- No date says that an old file was copied: the move records the ETag of each old file it compared, and only that or equal bytes lets one be deleted, or written over by a rollback.
+- The copy that a rollback leaves under `prepublish/` may go seven hours later, after one more look with the same command.
+- A direct publish and the return of a withdrawn dataset claim the dataset first (`direct_publications`), so that no move begins while they run.
+
 ### Decisions
 
 1. **A new location, `migrating`.**
