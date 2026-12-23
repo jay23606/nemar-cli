@@ -13,6 +13,44 @@ what merged, and this file says what it meant.
 Newest first. Dates are the tag's publication date, UTC. Backfilled from 0.9.16 onward;
 earlier releases are described only by their generated notes.
 
+## 0.10.80 - 2026-12-23
+
+Release 0.10.80 (#3318, #3334, #3335, ADR 0194).
+The bucket policy names every private dataset and AWS caps it at 20,480 bytes, so new deposits and publications were about to be refused (#2497, #3209).
+This release adds one private prefix, `prepublish/<id>/`, for data that is not published yet, and what is needed to publish from it and to move existing private datasets there.
+New deposits are stored as before until the owner sets `PREPUBLISH_DEPOSITS_ENABLED`, which this release sets nowhere.
+Until the policy has the `prepublish/*` entry, each write of it needs 34 bytes more than before: with less than 66 bytes free, creating a dataset, a sandbox one included, and taking one offline are refused.
+
+**Storage of unpublished data.**
+
+- `datasets.storage_location` records where a dataset's data is, and one helper builds every key from it (#3325, migration `0212_storage_location.sql`).
+  Every existing dataset keeps its keys.
+- With the switch on, a new deposit is stored under `prepublish/<id>/` and adds nothing to the bucket policy; its credentials list only its own prefix, and it needs CLI 0.10.80 (#3328).
+- Publishing such a dataset copies it to `<id>/`, verifies and locks each data file, and points git-annex there, in a new approval step, `s3_promote`, that can be stopped and resumed (#3329, migration `0213_dataset_promotions.sql`).
+- A daily job deletes the staged copy 14 days after publication once the owner sets `PREPUBLISH_CLEANUP_ENABLED`; until then it only counts (#3330).
+- `nemar admin storage migrate <id>` moves one existing private dataset and then drops its policy entry; it is a dry run without `--apply`, and `--rollback` takes it back (#3333, migration `0214_dataset_migrations.sql`).
+
+**Changed for everybody.**
+
+- `nemar dataset push` with data to send needs a sign-in, and a refusal of upload credentials is final: AWS keys from the environment are used only when the server gave no answer and still names the place.
+  With no data to send it pushes git only (#3328).
+- A version DOI is no longer minted for a dataset that is not public (#3328).
+- Every bucket-policy write adds the `prepublish/*` entry, and a rewrite puts back entries of private datasets that an overlapping write removed, or tells the administrators (#3328, #3333).
+- Upload access to a private dataset stored at `<id>/` is refused (`dataset_storage_not_private`) while the bucket policy has no entry for it (409) or cannot be read (503); a missing entry is mailed to the administrators (#3318).
+  While its publication is under way the answer is 503 `dataset_being_published`, without a mail.
+- `nemar dataset push` uses AWS keys from the environment for a dataset that is not public only when the server says that its storage takes uploads now (`for_upload` and `accepts_uploads` of `download-credentials`) (#3318).
+- A direct publish, and a restore, is refused before anything is changed when the bucket policy has no room for it, or none to take it back: with less than 34 bytes free while the policy lacks the `prepublish/*` entry (#3318).
+  The administrators get a mail of its own about it.
+- Deleting a dataset keeps its policy entry when some of its objects could not be deleted (#3325).
+- File names given for an upload are validated more strictly (#3331).
+
+**Deploy note.**
+
+- Before the deploy, see that the bucket policy has at least 66 bytes free, and make `nemar admin storage policy rewrite` its first write afterwards.
+- Follow "The order of everything from section 7 on" in `.context/sts-policy-canary-runbook.md`: merge nemarDatasets/.github#194 right after the Worker is live, and turn no switch on and move no dataset before that and before its other steps have passed.
+- Once any dataset's `storage_location` is not `public`, do not roll the Worker back to 0.10.79.
+- The 60-day window for unpublished data (#3324) is not in this release.
+
 ## 0.10.79 - 2026-12-18
 
 Release 0.10.79 (#3269).

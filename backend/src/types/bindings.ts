@@ -407,6 +407,19 @@ export interface Bindings {
   MANIFEST_VIA_CENTRAL_WORKFLOW?: string; // "true" enables central workflow path
   MANIFEST_CALLBACK_SECRET?: string; // Workers secret; HMAC key for callback token
 
+  // Owner switch (ADR 0194). Only "1" stores a new deposit under `prepublish/<id>/`; any other value,
+  // unset included, keeps it at `<id>/` with a bucket-policy entry of its own. It decides only where a
+  // dataset is CREATED: everything after reads the row's `storage_location`, so turning it off strands
+  // nothing. In no table of wrangler-sccn.toml (backend/test/prepublish-switch-flag.test.ts).
+  PREPUBLISH_DEPOSITS_ENABLED?: string;
+  // Owner switch (ADR 0194). Only "1" lets the daily job delete the staged copy of a dataset that was
+  // promoted 14 days ago (services/staged-cleanup.ts); with any other value, unset included, it counts what
+  // it would delete. In no table of wrangler-sccn.toml (backend/test/prepublish-switch-flag.test.ts).
+  PREPUBLISH_CLEANUP_ENABLED?: string;
+  // TEST-ONLY: smaller limits for a promotion's copies, as JSON (`CopyLimits`). Read only beside a test's
+  // own S3_ENDPOINT_URL, so no deployment has a use for it (services/promotion.ts).
+  PROMOTION_TEST_LIMITS?: string;
+
   // Automatic OpenNeuro import (#775). When "true" the cron tick discovers new
   // OpenNeuro datasets and imports+publishes every eligible one, backing off only on
   // rate signals (ADR 0158); OFF/unset = the tick no-ops. Prod-only (dev has no

@@ -1,12 +1,13 @@
 /**
  * Admin routes: publication workflow (list/deny/approve publication requests,
- * S3 Object Lock). The approve route is a thin adapter over the 16-step
+ * S3 Object Lock). The approve route is a thin adapter over the
  * state machine in services/publication-orchestrator.ts (#904, epic #902);
  * list/deny/s3-lock handlers moved verbatim from routes/admin.ts in #903.
  */
 
 import { z } from "zod";
 import { zValidator } from "../../middleware/validator";
+import { type StorageLocationRow, storageRootOf } from "../../services/storage-root.js";
 
 import {
   APPROVAL_DISPATCH_TOKEN_HEADER,
@@ -26,6 +27,7 @@ import {
   substringLikePattern,
 } from "../../../../shared/publish-list-search.js";
 import { auditLogStatement } from "../../db/audit-log";
+import { refuseOldCli } from "../../middleware/cliVersion";
 import {
   ACTIVE_REQUEST_TAIL_SQL,
   approvalInFlightSql,
@@ -47,6 +49,7 @@ import {
   screenView,
   startIdentifierScreen,
 } from "../../services/identifier-screen";
+import { PREPUBLISH_MIN_CLI_VERSION, refuseUnpromoted } from "../../services/prepublish";
 import { restorePublicationRequest } from "../../services/publication-auto-deny";
 import { denyPublicationRequest } from "../../services/publication-deny";
 import {
@@ -473,7 +476,7 @@ export function registerPublishRoutes(admin: AdminRouter): void {
 
   /**
    * POST /admin/publish/:id/approve - Approve and run the publication
-   * orchestrator. The 16-step state machine lives in
+   * orchestrator. The state machine lives in
    * services/publication-orchestrator.ts (#904); this route is a thin adapter.
    *
    * The body carries `resume`, `skip_ci_check` and the S3 lock fields as before, and two fields
@@ -523,6 +526,17 @@ export function registerPublishRoutes(admin: AdminRouter): void {
    *                         `approving` (when caught by preflight), and admins were alerted. Body is
    *                         `{ error: <sentence>, code: "bucket_policy_full", projected_bytes,
    *                         current_bytes?, max_bytes }`.
+   *   426 CLI version too old  the dataset's data is under `prepublish/` and the CLI is older than
+   *                         `PREPUBLISH_MIN_CLI_VERSION`: it would read `hasMore` of a promotion (ADR
+   *                         0194) as the end of the run. Nothing was changed.
+   *   409, or 503 when trying again may help  the promotion did not begin, and nothing was changed.
+   *                         Body `{ error: <sentence>, code, promotion?: { key } }`, `code` one of
+   *                         prepublish_not_private, promotion_unknown_files,
+   *                         promotion_destination_not_empty, promotion_not_checked,
+   *                         bucket_policy_full.
+   *   409 promotion_stopped, or 500 when trying again may help  the promotion stopped under way. Body
+   *                         `{ error: <sentence>, code, promotion: { phase, key } }`; the same
+   *                         approval with `resume` goes on. The key is only in that field.
    *   409 approval_closed_during_run  the request was closed (denied, blocked again or filed
    *                         again) while the run ran, or when a resumed run whose steps are all
    *                         done found a request that is not `approving`: the steps HAVE run, the
@@ -554,6 +568,15 @@ export function registerPublishRoutes(admin: AdminRouter): void {
         },
         403,
       );
+    }
+    const staged = await c.env.DB.prepare(
+      "SELECT dataset_id, storage_location FROM datasets WHERE dataset_id = ?",
+    )
+      .bind(c.req.param("id"))
+      .first<StorageLocationRow>();
+    if (staged && refuseUnpromoted(staged)) {
+      const tooOld = refuseOldCli(c, PREPUBLISH_MIN_CLI_VERSION);
+      if (tooOld) return tooOld;
     }
     const result = await runPublicationApproval({
       db: c.env.DB,
@@ -1066,6 +1089,8 @@ export function registerPublishRoutes(admin: AdminRouter): void {
    * (`lockObjectKeys`): an upstream re-pull's release locks what its copy and uploads wrote, not
    * the whole prefix (ADR 0111, decision 8). Either way a 403 counts as locked only when the
    * object's retention, read back, is a lock this route sets.
+   *
+   * A dataset stored under `prepublish/` is refused: nothing there is ever locked.
    */
   admin.post("/datasets/:id/s3-lock", async (c) => {
     const datasetId = c.req.param("id");
@@ -1076,9 +1101,9 @@ export function registerPublishRoutes(admin: AdminRouter): void {
     };
 
     const dataset = await db
-      .prepare("SELECT dataset_id FROM datasets WHERE dataset_id = ?")
+      .prepare("SELECT dataset_id, storage_location FROM datasets WHERE dataset_id = ?")
       .bind(datasetId)
-      .first<{ dataset_id: string }>();
+      .first<StorageLocationRow>();
 
     if (!dataset) {
       return c.json({ error: "Dataset not found" }, 404);
@@ -1101,7 +1126,11 @@ export function registerPublishRoutes(admin: AdminRouter): void {
         );
       }
       try {
-        const result = await lockObjectKeys(getS3Config(c.env), datasetId, objects as string[]);
+        const result = await lockObjectKeys(
+          getS3Config(c.env),
+          storageRootOf(dataset),
+          objects as string[],
+        );
         return c.json({
           message: result.failed.length === 0 ? "Objects locked" : "Some objects failed",
           dataset_id: datasetId,
@@ -1118,7 +1147,7 @@ export function registerPublishRoutes(admin: AdminRouter): void {
     try {
       const result = await applyObjectLockBatch(
         getS3Config(c.env),
-        datasetId,
+        storageRootOf(dataset),
         body.continuation_token,
       );
 
